@@ -94,7 +94,7 @@ def shield_protect(
                     raise HTTPException(status_code=400, detail="Invalid JSON body")
 
             if not token and isinstance(body_json, dict):
-                token = body_json.get("token")
+                token = body_json.get("token") or body_json.get("synapse_token")
             if not pow_nonce and isinstance(body_json, dict):
                 pow_nonce = body_json.get("pow_nonce")
             if not pow_salt and isinstance(body_json, dict):
@@ -114,9 +114,9 @@ def shield_protect(
             )
 
             if not decision.allowed:
-                raise HTTPException(
+                return JSONResponse(
                     status_code=decision.status_code,
-                    detail=decision.to_dict(),
+                    content=decision.to_dict(),
                     headers=decision.headers,
                 )
 
@@ -202,7 +202,7 @@ class SynapseShieldMiddleware(BaseHTTPMiddleware):
         user_agent = request.headers.get("user-agent", "unknown")
 
         if not token and isinstance(body_json, dict):
-            token = body_json.get("token")
+            token = body_json.get("token") or body_json.get("synapse_token")
         if not pow_nonce and isinstance(body_json, dict):
             pow_nonce = body_json.get("pow_nonce")
         if not pow_salt and isinstance(body_json, dict):

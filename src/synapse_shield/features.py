@@ -3,10 +3,15 @@ Synapse Shield - Kinematic Feature Extractor v0.10.0 (Native Rust Core Accelerat
 """
 
 import math
+import logging
 import re
 from typing import Any
 
 import numpy as np
+
+from ._native import NATIVE_ERRORS
+
+logger = logging.getLogger(__name__)
 
 try:
     from . import synapse_core_rs
@@ -64,6 +69,16 @@ def _parse_browser_bool(v: Any) -> bool:
     return f is not None and f != 0.0
 
 
+def _safe_var(values: list[float], mean: float) -> float:
+    if not values:
+        return 0.0
+    try:
+        var = sum((x - mean) ** 2 for x in values) / len(values)
+        return var if math.isfinite(var) else 0.0
+    except OverflowError:
+        return 0.0
+
+
 def is_rust_accelerated() -> bool:
     """Returns True if the native Rust core extension is loaded and active."""
     return HAS_RUST_CORE
@@ -74,8 +89,8 @@ def evaluate_curvature_zerocopy(x: Any, y: Any, t: Any) -> dict[str, float]:
     if HAS_RUST_CORE and synapse_core_rs is not None:
         try:
             return synapse_core_rs.evaluate_curvature_zerocopy_rs(x, y, t)
-        except Exception:
-            pass
+        except NATIVE_ERRORS as e:
+            logger.warning("[Synapse Shield] Zero-copy curvature SIMD failed (%s), falling back to Python", e)
 
     # NumPy fallback
     try:
@@ -128,57 +143,63 @@ def _gated_dts(dt_a: np.ndarray, keep: np.ndarray) -> np.ndarray:
 
 def _curvature_metrics(x: Any, y: Any, t: Any) -> dict[str, float]:
     """Differential curvature naturalness; mirrors crates/synapse_core_rs/src/curvature.rs exactly."""
-    x_arr = np.asarray(x, dtype=np.float64)
-    y_arr = np.asarray(y, dtype=np.float64)
-    t_arr = np.asarray(t, dtype=np.float64)
-    n = min(len(x_arr), len(y_arr), len(t_arr))
-    if n < 4:
-        return {"curvature_score": 0.0, "mean_curvature": 0.0, "curvature_var": 0.0, "curvature_rate_var": 0.0}
-    x_arr, y_arr, t_arr = x_arr[:n], y_arr[:n], t_arr[:n]
+    defaults = {"curvature_score": 0.0, "mean_curvature": 0.0, "curvature_var": 0.0, "curvature_rate_var": 0.0}
+    try:
+        x_arr = np.asarray(x, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        t_arr = np.asarray(t, dtype=np.float64)
+        n = min(len(x_arr), len(y_arr), len(t_arr))
+        if n < 4:
+            return defaults
+        x_arr, y_arr, t_arr = x_arr[:n], y_arr[:n], t_arr[:n]
+        if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr)) and np.all(np.isfinite(t_arr))):
+            return defaults
 
-    dt = np.maximum(np.diff(t_arr), 0.1)
-    dx, dy = np.diff(x_arr), np.diff(y_arr)
-    vx = dx / dt
-    vy = dy / dt
+        dt = np.maximum(np.diff(t_arr), 0.1)
+        dx, dy = np.diff(x_arr), np.diff(y_arr)
+        vx = dx / dt
+        vy = dy / dt
 
-    dt_a = (dt[1:] + dt[:-1]) * 0.5
-    ax = np.diff(vx) / dt_a
-    ay = np.diff(vy) / dt_a
+        dt_a = (dt[1:] + dt[:-1]) * 0.5
+        ax = np.diff(vx) / dt_a
+        ay = np.diff(vy) / dt_a
 
-    vx_s = vx[1:]
-    vy_s = vy[1:]
-    num = np.abs(vx_s * ay - vy_s * ax)
-    v_sq = vx_s**2 + vy_s**2 + 1e-6
-    kappa = num / (v_sq * np.sqrt(v_sq))
+        vx_s = vx[1:]
+        vy_s = vy[1:]
+        num = np.abs(vx_s * ay - vy_s * ax)
+        v_sq = vx_s**2 + vy_s**2 + 1e-6
+        kappa = num / (v_sq * np.sqrt(v_sq))
 
-    candidates = [_kappa_moments(kappa, dt_a[1:])]
-    mean_k, var_k, var_dk, _ = candidates[0]
+        candidates = [_kappa_moments(kappa, dt_a[1:])]
+        mean_k, var_k, var_dk, _ = candidates[0]
 
-    # Moments over "moving" points only: both neighbouring steps >= CURVATURE_MIN_STEP_PX.
-    step = np.hypot(dx, dy)
-    keep = (step[:-1] >= CURVATURE_MIN_STEP_PX) & (step[1:] >= CURVATURE_MIN_STEP_PX)
-    gated = None
-    if int(keep.sum()) >= CURVATURE_MIN_GATED_POINTS:
-        gated = _kappa_moments(kappa[keep], _gated_dts(dt_a, keep))
-        candidates.append(gated)
+        # Moments over "moving" points only: both neighbouring steps >= CURVATURE_MIN_STEP_PX.
+        step = np.hypot(dx, dy)
+        keep = (step[:-1] >= CURVATURE_MIN_STEP_PX) & (step[1:] >= CURVATURE_MIN_STEP_PX)
+        gated = None
+        if int(keep.sum()) >= CURVATURE_MIN_GATED_POINTS:
+            gated = _kappa_moments(kappa[keep], _gated_dts(dt_a, keep))
+            candidates.append(gated)
 
-    if any(m < 1e-6 and v < 1e-7 for m, v, _, _ in candidates):
-        score = 0.95  # straight line bot
-    elif any(dv < 1e-8 and v < 1e-4 for _, v, dv, _ in candidates):
-        score = 0.90  # analytic Bezier / polynomial / minimum-jerk curve
-    elif gated is not None and (gated[2] > 5.0 or gated[1] > 10.0):
-        score = 0.85  # chaotic curvature while actually moving
-    elif gated is not None and gated[3] > 0.5 and gated[2] > 2.0:
-        score = 0.75
-    else:
-        score = 0.10
+        if any(m < 1e-6 and v < 1e-7 for m, v, _, _ in candidates):
+            score = 0.95  # straight line bot
+        elif any(dv < 1e-8 and v < 1e-4 for _, v, dv, _ in candidates):
+            score = 0.90  # analytic Bezier / polynomial / minimum-jerk curve
+        elif gated is not None and (gated[2] > 5.0 or gated[1] > 10.0):
+            score = 0.85  # chaotic curvature while actually moving
+        elif gated is not None and gated[3] > 0.5 and gated[2] > 2.0:
+            score = 0.75
+        else:
+            score = 0.10
 
-    return {
-        "curvature_score": score,
-        "mean_curvature": mean_k,
-        "curvature_var": var_k,
-        "curvature_rate_var": var_dk,
-    }
+        return {
+            "curvature_score": score if math.isfinite(score) else 0.0,
+            "mean_curvature": mean_k if math.isfinite(mean_k) else 0.0,
+            "curvature_var": var_k if math.isfinite(var_k) else 0.0,
+            "curvature_rate_var": var_dk if math.isfinite(var_dk) else 0.0,
+        }
+    except Exception:
+        return defaults
 
 
 def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> dict[str, Any]:
@@ -186,8 +207,8 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
     if HAS_RUST_CORE and not force_python and isinstance(telemetry, dict) and synapse_core_rs is not None:
         try:
             return synapse_core_rs.extract_features_rs(telemetry)
-        except Exception:
-            pass  # Fail gracefully to pure Python/NumPy implementation
+        except NATIVE_ERRORS as e:
+            logger.warning("[Synapse Shield] Native Rust feature extraction failed (%s), falling back to Python", e)
 
     features = {
         "mouse_points": 0,
@@ -205,7 +226,7 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         "key_interval_avg": 0.0,
         "key_interval_var": 0.0,
         "webdriver": False,
-        "screen_valid": True,
+        "screen_valid": False,
         "scroll_count": 0,
         "terminal_decel_ratio": 1.0,
         "plugins_length": 1,
@@ -215,7 +236,7 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         "touch_radius_var": 0.0,
         "avg_touch_force": 0.0,
         "touch_event_count": 0,
-        "screen_width": 1024.0,
+        "screen_width": 0.0,
         "spectral_purity": 0.0,
         "spectral_entropy": 1.0,
         "submovement_count": 0,
@@ -241,87 +262,128 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         return features
 
     # 1. Tarayıcı, Ekran ve Mobil Donanım Telemetrisi
-    browser = telemetry.get("browser", {})
-    if isinstance(browser, dict):
-        features["webdriver"] = _parse_browser_bool(browser.get("webdriver", False))
-        screen_width = _parse_browser_f64(browser.get("screen_width"))
-        screen_height = _parse_browser_f64(browser.get("screen_height"))
-        screen_width = 0.0 if screen_width is None else screen_width
-        screen_height = 0.0 if screen_height is None else screen_height
-        features["screen_width"] = screen_width
-        if screen_width <= 0 or screen_height <= 0:
-            features["screen_valid"] = False
+    # Rule (1): a missing, null or non-object 'browser' is the same as an empty browser object: screen invalid
+    browser = telemetry.get("browser")
+    if not isinstance(browser, dict):
+        browser = {}
 
-        features["touch_supported"] = _parse_browser_bool(browser.get("touch_supported", False))
-        mtp = _parse_browser_i64(browser.get("max_touch_points"))
-        features["max_touch_points"] = 0 if mtp is None else mtp
-        plugins = _parse_browser_i64(browser.get("plugins_length"))
-        features["plugins_length"] = 1 if plugins is None else plugins
+    features["webdriver"] = _parse_browser_bool(browser.get("webdriver", False))
+    screen_width = _parse_browser_f64(browser.get("screen_width"))
+    screen_height = _parse_browser_f64(browser.get("screen_height"))
+    screen_width = 0.0 if screen_width is None else screen_width
+    screen_height = 0.0 if screen_height is None else screen_height
+    features["screen_width"] = screen_width
+    features["screen_valid"] = screen_width > 0.0 and screen_height > 0.0
 
-        dpr = _parse_browser_f64(browser.get("device_pixel_ratio"))
-        if dpr is not None and dpr > 0.0:
-            features["device_pixel_ratio"] = dpr
+    features["touch_supported"] = _parse_browser_bool(browser.get("touch_supported", False))
+    mtp = _parse_browser_i64(browser.get("max_touch_points"))
+    features["max_touch_points"] = 0 if mtp is None else mtp
+    plugins = _parse_browser_i64(browser.get("plugins_length"))
+    features["plugins_length"] = 1 if plugins is None else plugins
 
-        mv = _parse_browser_f64(browser.get("motion_variance"))
-        if mv is not None and mv >= 0.0:
-            features["motion_variance"] = mv
+    dpr = _parse_browser_f64(browser.get("device_pixel_ratio"))
+    if dpr is not None and dpr > 0.0:
+        features["device_pixel_ratio"] = dpr
 
-        webgl_renderer = str(browser.get("webgl_renderer", "")).lower()
-        if (
-            features["touch_supported"]
-            and 0.0 < features["screen_width"] < 768.0
-            and webgl_renderer
-        ):
-            desktop_or_emulator_gpus = (
-                "swiftshader",
-                "llvmpipe",
-                "softpipe",
-                "virtualbox",
-                "vmware",
-                "nvidia",
-                "geforce",
-                "radeon",
-                "uhd graphics",
-                "iris(tm)",
-                "microsoft basic render",
-            )
-            if any(sig in webgl_renderer for sig in desktop_or_emulator_gpus):
-                features["is_mobile_gpu_mismatch"] = True
+    mv = _parse_browser_f64(browser.get("motion_variance"))
+    if mv is not None and mv >= 0.0:
+        features["motion_variance"] = mv
+
+    webgl_renderer = str(browser.get("webgl_renderer", "")).lower()
+    if (
+        features["touch_supported"]
+        and 0.0 < features["screen_width"] < 768.0
+        and webgl_renderer
+    ):
+        desktop_or_emulator_gpus = (
+            "swiftshader",
+            "llvmpipe",
+            "softpipe",
+            "virtualbox",
+            "vmware",
+            "nvidia",
+            "geforce",
+            "radeon",
+            "uhd graphics",
+            "iris(tm)",
+            "microsoft basic render",
+        )
+        if any(sig in webgl_renderer for sig in desktop_or_emulator_gpus):
+            features["is_mobile_gpu_mismatch"] = True
 
     # 2. Sayaçlar ve Dokunma (Tap Hold Time) Biyometrisi
     scrolls = telemetry.get("scrolls", [])
-    clicks = telemetry.get("clicks", [])
-    features["scroll_count"] = len(scrolls) if isinstance(scrolls, list) else 0
-    features["click_count"] = len(clicks) if isinstance(clicks, list) else 0
+    valid_scrolls = 0
+    if isinstance(scrolls, list):
+        for s in scrolls:
+            if isinstance(s, dict):
+                valid = True
+                for k, v in s.items():
+                    if isinstance(v, (int, float)):
+                        fv = float(v)
+                        if not math.isfinite(fv):
+                            valid = False
+                            break
+                        if k in ("x", "y") and abs(fv) > 1e7:
+                            valid = False
+                            break
+                if valid:
+                    valid_scrolls += 1
+            elif isinstance(s, (int, float)):
+                fv = float(s)
+                if math.isfinite(fv) and abs(fv) <= 1e7:
+                    valid_scrolls += 1
+            else:
+                valid_scrolls += 1
+    features["scroll_count"] = valid_scrolls
 
+    clicks = telemetry.get("clicks", [])
     tap_durations: list[float] = []
     touch_click_count = 0
+    valid_click_count = 0
     if isinstance(clicks, list):
-        for c in clicks[:100]:
+        limit = min(len(clicks), 100)
+        for i, c in enumerate(clicks):
             if isinstance(c, dict):
-                r_c = 0.0
-                try:
-                    r_c = float(c.get("r", 0.0))
-                except (ValueError, TypeError):
+                valid = True
+                for k, v in c.items():
+                    if isinstance(v, (int, float)):
+                        fv = float(v)
+                        if not math.isfinite(fv):
+                            valid = False
+                            break
+                        if k in ("x", "y", "r") and abs(fv) > 1e7:
+                            valid = False
+                            break
+                if not valid:
+                    continue
+
+                valid_click_count += 1
+                if i < limit:
                     r_c = 0.0
-                is_touch_src = str(c.get("source", "")) == "touch"
+                    try:
+                        r_c = float(c.get("r", 0.0))
+                    except (ValueError, TypeError):
+                        r_c = 0.0
+                    is_touch_src = str(c.get("source", "")) == "touch"
 
-                dur_val = c.get("tap_duration_ms", c.get("duration_ms"))
-                valid_dur = 0.0
-                if isinstance(dur_val, (int, float)) and not math.isnan(dur_val) and not math.isinf(dur_val):
-                    d_f = float(dur_val)
-                    if 0.0 < d_f < 5000.0:
-                        tap_durations.append(d_f)
-                        valid_dur = d_f
+                    dur_val = c.get("tap_duration_ms", c.get("duration_ms"))
+                    valid_dur = 0.0
+                    if isinstance(dur_val, (int, float)):
+                        d_f = float(dur_val)
+                        if 0.0 < d_f < 5000.0:
+                            tap_durations.append(d_f)
+                            valid_dur = d_f
 
-                if r_c > 0.0 or is_touch_src or valid_dur > 0.0:
-                    touch_click_count += 1
+                    if r_c > 0.0 or is_touch_src or valid_dur > 0.0:
+                        touch_click_count += 1
 
+    features["click_count"] = valid_click_count
     features["tap_count"] = len(tap_durations)
     if tap_durations:
         avg_tap = sum(tap_durations) / len(tap_durations)
-        features["avg_tap_duration"] = avg_tap
-        features["tap_duration_var"] = sum((d - avg_tap) ** 2 for d in tap_durations) / len(tap_durations)
+        features["avg_tap_duration"] = avg_tap if math.isfinite(avg_tap) else 0.0
+        features["tap_duration_var"] = _safe_var(tap_durations, avg_tap)
 
     # Fare noktalarını klavye bölümünden ÖNCE ayrıştır: #5 mobil IME muafiyeti dokunma kanıtına bakar
     # (keystrokes.rs: compute_kinematics dokunma alanlarını klavyeden önce hesaplar).
@@ -334,26 +396,35 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                     x = float(m["x"])
                     y = float(m["y"])
                     t = float(m["t"])
-                    r = float(m.get("r", 0.0)) if "r" in m else 0.0
-                    f = float(m.get("f", 0.0)) if "f" in m else 0.0
+                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
+                        continue
+                    if abs(x) > 1e7 or abs(y) > 1e7:
+                        continue
+
+                    r = 0.0
+                    if "r" in m:
+                        r_val = float(m["r"])
+                        if not math.isfinite(r_val) or abs(r_val) > 1e7:
+                            continue
+                        r = max(0.0, r_val)
+
+                    f = 0.0
+                    if "f" in m:
+                        f_val = float(m["f"])
+                        if not math.isfinite(f_val) or abs(f_val) > 1e7:
+                            continue
+                        f = max(0.0, f_val)
+
                     is_touch_src = str(m.get("source", "")) == "touch"
-                    if not (
-                        math.isnan(x)
-                        or math.isnan(y)
-                        or math.isnan(t)
-                        or math.isinf(x)
-                        or math.isinf(y)
-                        or math.isinf(t)
-                    ):
-                        valid_moves.append({
-                            "x": x,
-                            "y": y,
-                            "t": t,
-                            "r": max(0.0, r) if not math.isnan(r) and not math.isinf(r) else 0.0,
-                            "f": max(0.0, f) if not math.isnan(f) and not math.isinf(f) else 0.0,
-                            "is_touch_source": is_touch_src,
-                        })
-                except (ValueError, TypeError):
+                    valid_moves.append({
+                        "x": x,
+                        "y": y,
+                        "t": t,
+                        "r": r,
+                        "f": f,
+                        "is_touch_source": is_touch_src,
+                    })
+                except (ValueError, TypeError, OverflowError):
                     continue
     # engine.py has_capacitive_data ile aynı: touch_event_count > 0 veya tap_count > 0.
     touch_evidence = (
@@ -372,26 +443,39 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
 
         if has_event_types:
             detailed = []
-            pending_downs: dict[str, list[float]] = {}
+            pending_downs: dict[str, list[Any]] = {}
             for k in keystrokes:
                 if not isinstance(k, dict):
                     continue
                 k_type = k.get("type", "down")
                 k_key = str(k.get("key", "unknown"))
+
                 t_val = None
+                has_non_finite = False
                 for kn in ["t", "down", "time"]:
                     v = k.get(kn)
-                    if isinstance(v, (int, float)) and not math.isnan(v) and not math.isinf(v):
-                        t_val = float(v)
-                        break
-                if t_val is None:
+                    if isinstance(v, (int, float)):
+                        fv = float(v)
+                        if not math.isfinite(fv):
+                            has_non_finite = True
+                            break
+                        if t_val is None:
+                            t_val = fv
+                if has_non_finite or t_val is None:
+                    continue
+
+                if "up" in k and isinstance(k["up"], (int, float)) and not math.isfinite(float(k["up"])):
+                    continue
+                if "duration_ms" in k and isinstance(k["duration_ms"], (int, float)) and not math.isfinite(float(k["duration_ms"])):
+                    continue
+                if "down" in k and isinstance(k["down"], (int, float)) and not math.isfinite(float(k["down"])):
                     continue
 
                 if k_type == "down":
                     pending_downs.setdefault(k_key, []).append((t_val, k.get("is_freq_digraph")))
                 elif k_type == "up":
                     up_val = k.get("up")
-                    if isinstance(up_val, (int, float)) and not math.isnan(up_val) and not math.isinf(up_val):
+                    if isinstance(up_val, (int, float)):
                         up_t = float(up_val)
                     else:
                         up_t = t_val
@@ -433,24 +517,38 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
             for k in keystrokes:
                 if isinstance(k, dict):
                     t_val = None
+                    has_non_finite = False
                     for kn in ["t", "down", "time"]:
                         v = k.get(kn)
-                        if isinstance(v, (int, float)) and not math.isnan(v) and not math.isinf(v):
-                            t_val = float(v)
-                            break
-                    if t_val is not None:
-                        key_str = str(k.get("key", "unknown"))
-                        up_val = k.get("up")
-                        if isinstance(up_val, (int, float)) and not math.isnan(up_val) and not math.isinf(up_val):
-                            up_val = float(up_val)
-                        elif "duration_ms" in k and isinstance(k["duration_ms"], (int, float)):
-                            up_val = t_val + float(k["duration_ms"])
-                        else:
-                            up_val = None
-                        entry = {"key": key_str, "down": t_val, "up": up_val}
-                        if "is_freq_digraph" in k:
-                            entry["is_freq_digraph"] = bool(k["is_freq_digraph"])
-                        detailed.append(entry)
+                        if isinstance(v, (int, float)):
+                            fv = float(v)
+                            if not math.isfinite(fv):
+                                has_non_finite = True
+                                break
+                            if t_val is None:
+                                t_val = fv
+                    if has_non_finite or t_val is None:
+                        continue
+
+                    if "up" in k and isinstance(k["up"], (int, float)) and not math.isfinite(float(k["up"])):
+                        continue
+                    if "duration_ms" in k and isinstance(k["duration_ms"], (int, float)) and not math.isfinite(float(k["duration_ms"])):
+                        continue
+
+                    key_str = str(k.get("key", "unknown"))
+                    up_val = k.get("up")
+                    dur_val = k.get("duration_ms")
+                    if up_val is not None and isinstance(up_val, (int, float)):
+                        up_final = float(up_val)
+                    elif dur_val is not None and isinstance(dur_val, (int, float)):
+                        up_final = t_val + float(dur_val)
+                    else:
+                        up_final = None
+
+                    entry = {"key": key_str, "down": t_val, "up": up_final}
+                    if "is_freq_digraph" in k:
+                        entry["is_freq_digraph"] = bool(k["is_freq_digraph"])
+                    detailed.append(entry)
 
         features["key_count"] = len(detailed)
         if len(detailed) > 0:
@@ -464,9 +562,8 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
 
             if dwell_times:
                 avg_dwell = sum(dwell_times) / len(dwell_times)
-                var_dwell = sum((x - avg_dwell) ** 2 for x in dwell_times) / len(dwell_times)
-                features["avg_dwell_time"] = avg_dwell
-                features["dwell_time_var"] = var_dwell
+                features["avg_dwell_time"] = avg_dwell if math.isfinite(avg_dwell) else 0.0
+                features["dwell_time_var"] = _safe_var(dwell_times, avg_dwell)
             else:
                 features["avg_dwell_time"] = 0.0
                 features["dwell_time_var"] = 0.0
@@ -481,11 +578,10 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
 
             if flight_times:
                 avg_flight = sum(flight_times) / len(flight_times)
-                var_flight = sum((x - avg_flight) ** 2 for x in flight_times) / len(flight_times)
-                features["avg_flight_time"] = avg_flight
-                features["flight_time_var"] = var_flight
-                features["key_interval_avg"] = avg_flight
-                features["key_interval_var"] = var_flight
+                features["avg_flight_time"] = avg_flight if math.isfinite(avg_flight) else 0.0
+                features["flight_time_var"] = _safe_var(flight_times, avg_flight)
+                features["key_interval_avg"] = features["avg_flight_time"]
+                features["key_interval_var"] = features["flight_time_var"]
             else:
                 features["avg_flight_time"] = 0.0
                 features["flight_time_var"] = 0.0
@@ -614,13 +710,14 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         if radii:
             features["touch_event_count"] = len(radii)
             avg_r = sum(radii) / len(radii)
-            features["avg_touch_radius"] = avg_r
-            features["touch_radius_var"] = sum((r_val - avg_r) ** 2 for r_val in radii) / len(radii)
+            features["avg_touch_radius"] = avg_r if math.isfinite(avg_r) else 0.0
+            features["touch_radius_var"] = _safe_var(radii, avg_r)
         else:
             features["touch_event_count"] = explicit_touch_moves + touch_click_count
 
         if forces:
-            features["avg_touch_force"] = sum(forces) / len(forces)
+            avg_f = sum(forces) / len(forces)
+            features["avg_touch_force"] = avg_f if math.isfinite(avg_f) else 0.0
 
         if len(valid_moves) >= 3:
             # En fazla 300 nokta işleyerek CPU darboğazını engelle
@@ -660,11 +757,11 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                 max_vel = max(velocities)
                 features["avg_velocity"] = avg_vel
                 features["max_velocity"] = max_vel
-                features["velocity_var"] = sum((v - avg_vel) ** 2 for v in velocities) / len(velocities)
+                features["velocity_var"] = _safe_var(velocities, avg_vel)
 
                 # dt varyansı (Zamanlama jitter'ı)
                 avg_dt = sum(dts) / len(dts)
-                features["dt_var"] = sum((dt - avg_dt) ** 2 for dt in dts) / len(dts)
+                features["dt_var"] = _safe_var(dts, avg_dt)
 
                 # Fitts Kanunu: Hedefe varırken yavaşlama oranı
                 last_segment_count = max(1, int(len(velocities) * 0.25))
@@ -710,7 +807,7 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                 if accelerations:
                     avg_acc = sum(accelerations) / len(accelerations)
                     features["avg_acceleration"] = avg_acc
-                    features["acceleration_var"] = sum((a - avg_acc) ** 2 for a in accelerations) / len(accelerations)
+                    features["acceleration_var"] = _safe_var(accelerations, avg_acc)
 
                     jerks = []
                     for i in range(1, len(accelerations)):
@@ -718,6 +815,17 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
 
                     if jerks:
                         features["avg_jerk"] = sum(map(abs, jerks)) / len(jerks)
+
+    _FINITE_FALLBACKS = {
+        "straightness": 1.0,
+        "terminal_decel_ratio": 1.0,
+        "spectral_entropy": 1.0,
+        "digraph_entropy": 0.5,
+        "device_pixel_ratio": 1.0,
+    }
+    for k, v in features.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            features[k] = _FINITE_FALLBACKS.get(k, 0.0)
 
     return features
 

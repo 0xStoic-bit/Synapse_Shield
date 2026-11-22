@@ -49,6 +49,8 @@ Check that everything is set up correctly:
 synapse-shield doctor
 ```
 
+> **Upgrading to 0.12 behind a reverse proxy?** The client IP is now read only from the header you name in `SYNAPSE_PROXY_HEADER` (default `x-forwarded-for`). Behind Cloudflare set `SYNAPSE_PROXY_HEADER=cf-connecting-ip`, otherwise every visitor looks like a Cloudflare IP ([details](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/CONFIGURATION.md)).
+
 <details>
 <summary><b>Docker</b></summary>
 
@@ -102,14 +104,14 @@ app.add_middleware(SynapseShieldMiddleware, protected_paths=["/api/login"])
 
 That's it. Requests to `/api/login` without a valid token, or that look automated, are refused before they reach your code.
 
-> When the server is unsure it answers `429 challenge_required` and asks for a background proof-of-work. The React and Vue SDKs solve it automatically (`submitProtected()`); with plain JS, `protectFetch` does not, so handle that response or use one of them ([details](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/INTEGRATIONS.md#proof-of-work-challenges)).
+> When the server is unsure it answers `429 challenge_required` and asks for a background proof-of-work. The React and Vue SDKs (`submitProtected()`) and plain JS (`submit()`, `protectFetch()`) solve it automatically in the background ([details](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/INTEGRATIONS.md#proof-of-work-challenges)).
 
 ## What your users experience
 
 | Situation | Result |
 | :--- | :--- |
 | Normal visitor (mouse, touch, trackpad) | Passes, sees nothing |
-| Keyboard-only or screen-reader user, very short interaction | Passes after a short background proof-of-work (handled by the React / Vue SDK) |
+| Keyboard-only or screen-reader user, very short interaction | Passes after a short background proof-of-work (handled by all three browser SDKs) |
 | Scripted bot, headless browser, replayed request | Blocked |
 
 Want to try it on real traffic first without blocking anyone? Use [shadow mode](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/SHADOW_MODE.md).

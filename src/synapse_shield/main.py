@@ -548,17 +548,41 @@ def _log_admin_auth_failure(reason: str, path: str, client_ip: str) -> None:
 
 def verify_admin(request: Request):
     """Admin endpoint'leri için yetkilendirme doğrulaması."""
-    dev_mode = os.environ.get("SYNAPSE_DEV_MODE", "0") == "1"
-    # Proxy arkasından gelen spoofed istekleri engellemek için get_client_ip kullanılır
-    client_ip = get_client_ip(request)
-    is_localhost = client_ip in ("127.0.0.1", "::1", "localhost", "testclient")
+    import ipaddress
 
-    # Sadece yerel geliştirme modunda localhost'a şifresiz izin ver.
-    if dev_mode and is_localhost:
-        print(f"WARNING: DEV_MODE is active. Bypassing auth for local IP: {client_ip}")
+    dev_mode = os.environ.get("SYNAPSE_DEV_MODE", "0") == "1"
+    raw_host = request.client.host if request.client else None
+
+    # Check if raw socket peer is loopback
+    is_raw_loopback = False
+    if raw_host:
+        if raw_host in ("localhost", "testclient"):
+            is_raw_loopback = True
+        else:
+            try:
+                is_raw_loopback = ipaddress.ip_address(raw_host).is_loopback
+            except ValueError:
+                is_raw_loopback = False
+
+    # Check if request carries any forwarding header
+    has_forwarding = False
+    forwarding_names = {"x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip"}
+    if hasattr(request, "headers"):
+        for k in request.headers.keys():
+            k_clean = k.lower().replace("_", "-")
+            if k_clean.startswith("http-"):
+                k_clean = k_clean[5:]
+            if k_clean in forwarding_names:
+                has_forwarding = True
+                break
+
+    # Sadece yerel geliştirme modunda temiz localhost raw socket'e şifresiz izin ver.
+    if dev_mode and is_raw_loopback and not has_forwarding:
+        print(f"WARNING: DEV_MODE is active. Bypassing auth for local IP: {raw_host}")
         return True
 
     # Üretimde (veya dev_mode olmayan durumlarda) IP'ye bakma, sadece secret doğrula.
+    client_ip = get_client_ip(request)
     admin_secret = os.environ.get("SYNAPSE_ADMIN_SECRET")
     provided_secret = request.headers.get("X-Admin-Secret")
     if not provided_secret:
@@ -691,6 +715,20 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
                     "bot_score": 0.0,
                     "classification": "Unknown",
                     "threat_type": "EXPIRED_CHALLENGE",
+                },
+            )
+        if reason == "NONCE_STORE_UNAVAILABLE":
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": "1"},
+                content={
+                    "status": "error",
+                    "decision": "error",
+                    "code": "NONCE_STORE_UNAVAILABLE",
+                    "error": "Nonce storage temporarily unavailable, please retry.",
+                    "bot_score": 0.0,
+                    "classification": "Unknown",
+                    "threat_type": "STORE_UNAVAILABLE",
                 },
             )
         # Replay / sahte / bozuk / relay token: yalnızca IP düzeyindeki 4-vuruş ban sayacına yazılır.
@@ -1061,7 +1099,7 @@ async def get_metrics(request: Request):
     accept = request.headers.get("accept", "").lower()
     if "openmetrics" in accept or ("text/plain" in accept and "application/json" not in accept):
         return _prometheus_response()
-    from . import synapse_core_rs
+    from . import _native, synapse_core_rs
     
     metrics = {
         "status": "ok",
@@ -1071,7 +1109,7 @@ async def get_metrics(request: Request):
     if synapse_core_rs:
         try:
             metrics["rust_engine"] = synapse_core_rs.get_state_engine_stats_rs()
-        except Exception as e:
+        except _native.NATIVE_ERRORS as e:
             metrics["error"] = str(e)
             
     return metrics

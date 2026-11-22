@@ -392,6 +392,33 @@ describe("Vue SDK submitProtected (scripted server)", () => {
     expect((await mounted.api().submitProtected("/api/login", buildBody)).status).toBe(429);
     expect(submits).toHaveLength(2);
   }, 30000);
+
+  it("solves and retries once when 429 challenge fields are nested under detail (defence in depth)", async () => {
+    const detailChallenge = {
+      status_code: 429,
+      detail: {
+        status: "challenge_required",
+        action: "challenge",
+        pow_difficulty: 2,
+        pow_salt: challenge.pow_salt,
+      },
+    };
+    const answers = [
+      { status: 429, body: detailChallenge },
+      { status: 200, body: { status: "allowed" } },
+    ];
+    const submits = installFetch(() => {
+      const a = answers.shift();
+      return jsonResponse(a.status, a.body);
+    });
+    mounted = await withClockOffset(2000, () => mountVue());
+    const res = await mounted.api().submitProtected("/api/login", buildBody);
+    expect(res.status).toBe(200);
+    expect(submits).toHaveLength(2);
+    expect(submits[0].body.pow_nonce).toBeUndefined();
+    expect(submits[1].body.pow_salt).toBe(challenge.pow_salt);
+    expect(submits[1].body.pow_nonce).toBeDefined();
+  }, 30000);
 });
 
 describe.skipIf(!PY)("Vue SDK vs Python verifier", () => {

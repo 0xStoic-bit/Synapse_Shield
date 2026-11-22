@@ -342,7 +342,10 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
     try {
       body = await first.clone().json();
     } catch (e) {}
-    if (!body || body.status !== "challenge_required" || typeof body.pow_salt !== "string" || !body.pow_salt) {
+    const challenge = [body, body?.detail, body?.extra].find(
+      (c) => c && typeof c === "object" && c.status === "challenge_required"
+    );
+    if (!challenge || typeof challenge.pow_salt !== "string" || !challenge.pow_salt) {
       reset();
       return first;
     }
@@ -354,7 +357,7 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
         freshAt = Date.now();
         return c;
       }),
-      solvePow(body.pow_salt, Number(body.pow_difficulty) || 4),
+      solvePow(challenge.pow_salt, Number(challenge.pow_difficulty) || 4),
     ]);
     if (!fresh || !solution) return first; // cannot comply (no Web Crypto / no challenge); caller sees the 429
 

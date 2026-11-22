@@ -108,41 +108,50 @@ class SynapseHybridModel:
         mouse_tensor: list of lists (60x5) or np.ndarray
         static_vector: list (8) or np.ndarray
         """
-        mouse = np.asarray(mouse_tensor, dtype=np.float32)
-        if mouse.ndim == 3 and mouse.shape[0] == 1:
-            mouse = mouse[0]
-        # (60, 5) olan matrisi (5, 60) şekline getir (PyTorch uyumlu)
-        mouse = mouse.T
-        static = np.asarray(static_vector, dtype=np.float32).ravel()
+        with np.errstate(all="ignore"):
+            mouse = np.asarray(mouse_tensor, dtype=np.float64)
+            if mouse.ndim == 3 and mouse.shape[0] == 1:
+                mouse = mouse[0]
+            invalid_mouse = ~np.isfinite(mouse) | (np.abs(mouse) > 1e7)
+            if np.any(invalid_mouse):
+                mouse = np.where(invalid_mouse, 0.0, mouse)
+            # (60, 5) olan matrisi (5, 60) şekline getir (PyTorch uyumlu)
+            mouse = mouse.astype(np.float32).T
 
-        # 1. 1D Convolution (Vektörel Sliding Window & BLAS Matris Çarpımı)
-        # Input: (5, 60), Output: (16, 60)
-        padded_mouse = np.pad(mouse, ((0, 0), (1, 1)), mode="constant", constant_values=0.0)
-        windows = np.lib.stride_tricks.sliding_window_view(padded_mouse, window_shape=3, axis=1)  # (5, 60, 3)
-        windows_flat = windows.transpose(1, 0, 2).reshape(60, 15)  # (60, 15)
-        c_out = np.dot(self.conv_w_flat, windows_flat.T) + self.conv_b_col
+            static = np.asarray(static_vector, dtype=np.float64).ravel()
+            invalid_static = ~np.isfinite(static) | (np.abs(static) > 1e7)
+            if np.any(invalid_static):
+                static = np.where(invalid_static, 0.0, static)
+            static = static.astype(np.float32)
 
-        # 2. ReLU
-        c_out = np.maximum(0, c_out)
+            # 1. 1D Convolution (Vektörel Sliding Window & BLAS Matris Çarpımı)
+            # Input: (5, 60), Output: (16, 60)
+            padded_mouse = np.pad(mouse, ((0, 0), (1, 1)), mode="constant", constant_values=0.0)
+            windows = np.lib.stride_tricks.sliding_window_view(padded_mouse, window_shape=3, axis=1)  # (5, 60, 3)
+            windows_flat = windows.transpose(1, 0, 2).reshape(60, 15)  # (60, 15)
+            c_out = np.dot(self.conv_w_flat, windows_flat.T) + self.conv_b_col
 
-        # 3. Global Max Pooling 1D (AdaptiveMaxPool1d(1))
-        # Input: (16, 60) -> Output: (16,)
-        pool_out = np.max(c_out, axis=1)
+            # 2. ReLU
+            c_out = np.maximum(0, c_out)
 
-        # 4. Late Fusion (Concat)
-        # Output: (16 + 8) = (24,)
-        merged = np.concatenate((pool_out, static))
+            # 3. Global Max Pooling 1D (AdaptiveMaxPool1d(1))
+            # Input: (16, 60) -> Output: (16,)
+            pool_out = np.max(c_out, axis=1)
 
-        # 5. Fully Connected 1
-        x = np.dot(merged, self.fc1_w) + self.fc1_b
-        x = np.maximum(0, x)  # ReLU
+            # 4. Late Fusion (Concat)
+            # Output: (16 + 8) = (24,)
+            merged = np.concatenate((pool_out, static))
 
-        # 6. Fully Connected 2
-        x = np.dot(x, self.fc2_w) + self.fc2_b
+            # 5. Fully Connected 1
+            x = np.dot(merged, self.fc1_w) + self.fc1_b
+            x = np.maximum(0, x)  # ReLU
 
-        # 7. Sigmoid
-        # Sayısal stabilite için float32 uyumlu clip (-50, 50)
-        x = np.clip(x, -50.0, 50.0)
-        prob = 1.0 / (1.0 + np.exp(-x[0]))
+            # 6. Fully Connected 2
+            x = np.dot(x, self.fc2_w) + self.fc2_b
 
-        return float(prob)
+            # 7. Sigmoid
+            # Sayısal stabilite için float32 uyumlu clip (-50, 50)
+            x = np.clip(x, -50.0, 50.0)
+            prob = 1.0 / (1.0 + np.exp(-x[0]))
+
+            return float(prob)

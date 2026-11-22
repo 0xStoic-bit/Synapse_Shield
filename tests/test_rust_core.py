@@ -157,15 +157,16 @@ def test_rust_l1_ip_ban_lifecycle():
 
 def test_storage_backend_integration_with_rust():
     """Verify that SQLiteStorageBackend delegates to Rust L1 seamlessly."""
-    from synapse_shield.storage import SQLiteStorageBackend
+    from synapse_shield.storage import NonceResult, SQLiteStorageBackend
 
     backend = SQLiteStorageBackend()
     backend.clear_all()
 
     # Nonce check
     n = "storage_test_nonce_xyz"
-    assert backend.consume_nonce(n) is True
-    assert backend.consume_nonce(n) is False  # Replay blocked
+    # A5: consume_nonce returns NonceResult enum instead of bool; keep anti-replay check
+    assert backend.consume_nonce(n) == NonceResult.FRESH
+    assert backend.consume_nonce(n) == NonceResult.REPLAY  # Replay blocked
 
     # IP Ban check
     ip = "172.16.0.42"

@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from synapse_shield import storage as storage_mod
-from synapse_shield.storage import RedisStorageBackend, SQLiteStorageBackend, get_storage, set_storage
+from synapse_shield.storage import NonceResult, RedisStorageBackend, SQLiteStorageBackend, get_storage, set_storage
 
 fakeredis = pytest.importorskip("fakeredis")
 
@@ -65,8 +65,9 @@ class _BrokenRedis:
 
 
 def test_redis_nonce_is_single_use_and_expires(redis_backend):
-    assert redis_backend.consume_nonce("n1", ttl_sec=60) is True
-    assert redis_backend.consume_nonce("n1", ttl_sec=60) is False
+    # A5: consume_nonce returns NonceResult enum instead of bool; anti-replay preserved
+    assert redis_backend.consume_nonce("n1", ttl_sec=60) == NonceResult.FRESH
+    assert redis_backend.consume_nonce("n1", ttl_sec=60) == NonceResult.REPLAY
     ttl = redis_backend.client.ttl("synapse:nonce:n1")
     assert 0 < ttl <= 60
 
@@ -154,8 +155,9 @@ def test_redis_outage_falls_back_to_sqlite_for_every_operation(tmp_path):
     fallback = SQLiteStorageBackend(db_path=str(tmp_path / "fb.db"))
     b = RedisStorageBackend("redis://down", client=_BrokenRedis(), fallback=fallback)
     try:
-        assert b.consume_nonce("fb-nonce") is True
-        assert b.consume_nonce("fb-nonce") is False, "replay protection must survive a Redis outage"
+        # A5: consume_nonce returns NonceResult enum; anti-replay preserved during Redis outage
+        assert b.consume_nonce("fb-nonce") == NonceResult.FRESH
+        assert b.consume_nonce("fb-nonce") == NonceResult.REPLAY, "replay protection must survive a Redis outage"
         b.ban_ip("2.2.2.2", duration_sec=60)
         assert b.is_ip_banned("2.2.2.2") is True
         b.unban_ip("2.2.2.2")
@@ -283,7 +285,8 @@ def test_sqlite_nonce_cleanup_removes_expired_rows(no_rust, sqlite_backend):
     with sqlite3.connect(sqlite_backend.db_path) as conn:
         conn.execute("INSERT INTO used_nonces VALUES ('old', ?)", (int(time.time()) - 10,))
     sqlite_backend._last_nonce_cleanup = 0.0
-    assert sqlite_backend.consume_nonce("fresh") is True
+    # A5: consume_nonce returns NonceResult enum instead of bool
+    assert sqlite_backend.consume_nonce("fresh") == NonceResult.FRESH
     with sqlite3.connect(sqlite_backend.db_path) as conn:
         rows = {r[0] for r in conn.execute("SELECT nonce FROM used_nonces")}
     assert rows == {"fresh"}
@@ -354,7 +357,8 @@ def test_sqlite_unusable_database_fails_closed_for_nonces(no_rust, tmp_path):
     Ban lookups fail OPEN (return False) and strikes fall back to the in-memory L1 window.
     """
     b = SQLiteStorageBackend(db_path=str(tmp_path))  # a directory, not a file
-    assert b.consume_nonce("x") is False
+    # A5: Unusable database fails with NonceResult.UNAVAILABLE (503 path, never REPLAY)
+    assert b.consume_nonce("x") == NonceResult.UNAVAILABLE
     assert b.is_ip_banned("1.1.1.1") is False
     b.ban_ip("1.1.1.1")
     b.unban_ip("1.1.1.1")
@@ -393,7 +397,8 @@ def test_sqlite_pragma_failure_is_tolerated(tmp_path, monkeypatch):
 
     monkeypatch.setattr(storage_mod.sqlite3, "connect", lambda *a, **k: NoPragmaConn(real_connect(*a, **k)))
     b = SQLiteStorageBackend(db_path=str(tmp_path / "p.db"))
-    assert b.consume_nonce("ok") is True
+    # A5: consume_nonce returns NonceResult enum instead of bool
+    assert b.consume_nonce("ok") == NonceResult.FRESH
     b.close()
 
 
@@ -501,8 +506,9 @@ def test_rust_errors_fall_back_to_sqlite(monkeypatch, tmp_path):
     monkeypatch.setattr(storage_mod, "synapse_core_rs", _RaisingRust())
     b = SQLiteStorageBackend(db_path=str(tmp_path / "rerr.db"))  # hydration error is logged
     try:
-        assert b.consume_nonce("r1") is True
-        assert b.consume_nonce("r1") is False, "SQLite must still block the replay"
+        # A5: consume_nonce returns NonceResult enum; anti-replay preserved on Rust error fallback
+        assert b.consume_nonce("r1") == NonceResult.FRESH
+        assert b.consume_nonce("r1") == NonceResult.REPLAY, "SQLite must still block the replay"
         b.ban_ip("13.0.0.1", duration_sec=60)
         b._ip_ban_cache.clear()
         assert b.is_ip_banned("13.0.0.1") is True

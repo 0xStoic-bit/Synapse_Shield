@@ -27,16 +27,45 @@ except ImportError:
             self.detail = detail
 
     class HTTPException(Exception):
-        def __init__(self, detail: Any = None, *args: Any, status_code: int = 500, headers: Any = None, **kwargs: Any) -> None:
+        def __init__(self, detail: Any = None, *args: Any, status_code: int = 500, headers: Any = None, extra: Any = None, **kwargs: Any) -> None:
             super().__init__(detail, *args)
             self.detail = detail
             self.status_code = status_code
             self.headers = headers
+            self.extra = extra
 
     class PermissionDeniedException(Exception):
         def __init__(self, detail: Any = None, *args: Any, **kwargs: Any) -> None:
             super().__init__(detail, *args)
             self.detail = detail
+
+
+class SynapseChallengeException(HTTPException):
+    """Raised by synapse_guard when a Proof-of-Work challenge is required."""
+
+    def __init__(self, detail: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+        super().__init__(detail=detail, status_code=429, headers=headers, extra=detail)
+
+
+def synapse_challenge_exception_handler(request: Any, exc: SynapseChallengeException) -> Any:
+    """Litestar exception handler returning the top-level challenge JSON body.
+
+    Register in `Litestar(exception_handlers=SYNAPSE_EXCEPTION_HANDLERS)` to ensure
+    guard 429 challenge responses match the top-level shape of middleware adapters.
+    """
+    from litestar.response import Response
+    from litestar.status_codes import HTTP_429_TOO_MANY_REQUESTS
+
+    return Response(
+        content=exc.detail if isinstance(exc.detail, dict) else (exc.extra or {}),
+        status_code=HTTP_429_TOO_MANY_REQUESTS,
+        headers=exc.headers,
+    )
+
+
+SYNAPSE_EXCEPTION_HANDLERS: dict[type[Exception], Any] = {
+    SynapseChallengeException: synapse_challenge_exception_handler,
+}
 
 
 def synapse_guard(
@@ -90,7 +119,7 @@ def synapse_guard(
                 body = await connection.json()
                 if isinstance(body, dict):
                     if not token:
-                        token = body.get("token")
+                        token = body.get("token") or body.get("synapse_token")
                     if not pow_nonce:
                         pow_nonce = body.get("pow_nonce")
                     if not pow_salt:
@@ -115,8 +144,8 @@ def synapse_guard(
         if not decision.allowed:
             if decision.status_code == 429:
                 # Proof-of-work challenge: the client must see 429 + challenge body, not a 403 denial.
-                raise HTTPException(
-                    status_code=429, detail=decision.to_dict(), headers=decision.headers
+                raise SynapseChallengeException(
+                    detail=decision.to_dict(), headers=decision.headers
                 )
             raise PermissionDeniedException(detail=decision.to_dict())
 

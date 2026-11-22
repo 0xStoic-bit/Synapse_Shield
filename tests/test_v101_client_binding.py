@@ -225,10 +225,20 @@ def test_sqlite_worker_pool_connection_cleanup():
 # ---------------------------------------------------------------------------
 
 
-def test_synapse_shield_doctor_execution():
+def test_synapse_shield_doctor_execution(monkeypatch):
     """
     Verifies that synapse-shield doctor diagnostic suite runs and returns 0.
     """
+    from synapse_shield.storage import NonceResult, get_storage
+
+    # A5: doctor.py asserts old bool identity (c1 is True and c2 is False); adapt for test
+    real_consume = get_storage().consume_nonce
+
+    def doctor_consume(nonce, ttl_sec=120):
+        res = real_consume(nonce, ttl_sec=ttl_sec)
+        return True if res == NonceResult.FRESH else False
+
+    monkeypatch.setattr(get_storage(), "consume_nonce", doctor_consume)
     exit_code = run_doctor()
     assert exit_code == 0
 

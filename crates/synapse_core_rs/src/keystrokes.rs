@@ -42,13 +42,24 @@ pub fn evaluate_keystroke_dynamics_ctx(
     touch_evidence: bool,
     screen_width: f64,
 ) -> KeystrokeMetrics {
-    let key_count = keystrokes.len();
+    // 1. Filter out non-finite keystrokes and sort chronologically by keydown timestamp
+    let mut sorted_keys: Vec<DetailedKeystroke> = keystrokes
+        .iter()
+        .filter(|k| k.down.is_finite())
+        .map(|k| {
+            let mut c = k.clone();
+            if let Some(u) = c.up {
+                if !u.is_finite() {
+                    c.up = None;
+                }
+            }
+            c
+        })
+        .collect();
+    let key_count = sorted_keys.len();
     if key_count == 0 {
         return KeystrokeMetrics::default();
     }
-
-    // 1. Sort keystrokes chronologically by keydown timestamp
-    let mut sorted_keys = keystrokes.to_vec();
     sorted_keys.sort_by(|a, b| a.down.partial_cmp(&b.down).unwrap_or(std::cmp::Ordering::Equal));
 
     // 2. Dwell Time Analysis (Td = tup - tdown)
@@ -219,12 +230,12 @@ pub fn evaluate_keystroke_dynamics_ctx(
 
     KeystrokeMetrics {
         key_count,
-        avg_dwell_time: avg_dwell,
-        dwell_time_var: var_dwell,
-        avg_flight_time: avg_flight,
-        flight_time_var: var_flight,
-        digraph_entropy: entropy,
-        keystroke_score: score.clamp(0.0, 1.0),
+        avg_dwell_time: if avg_dwell.is_finite() { avg_dwell } else { 0.0 },
+        dwell_time_var: if var_dwell.is_finite() { var_dwell } else { 0.0 },
+        avg_flight_time: if avg_flight.is_finite() { avg_flight } else { 0.0 },
+        flight_time_var: if var_flight.is_finite() { var_flight } else { 0.0 },
+        digraph_entropy: if entropy.is_finite() { entropy } else { 0.5 },
+        keystroke_score: if score.is_finite() { score.clamp(0.0, 1.0) } else { 0.0 },
     }
 }
 

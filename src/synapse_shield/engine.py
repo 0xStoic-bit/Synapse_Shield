@@ -46,28 +46,51 @@ def trajectory_shape_hash(telemetry: Any) -> str | None:
     moves = telemetry.get("mouse_movements") if isinstance(telemetry, dict) else None
     if not isinstance(moves, list) or len(moves) < SHAPE_HASH_MIN_POINTS:
         return None
+    valid_pts = []
+    for m in moves[:5000]:
+        if not isinstance(m, dict):
+            continue
+        try:
+            x = float(m["x"])
+            y = float(m["y"])
+            t = float(m["t"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
+            continue
+        if abs(x) > 1e7 or abs(y) > 1e7:
+            continue
+        valid_pts.append((x, y, t))
+    if len(valid_pts) < SHAPE_HASH_MIN_POINTS:
+        return None
+
     try:
-        a = np.array([[float(m["x"]), float(m["y"]), float(m["t"])] for m in moves[:5000]], dtype=float)
-    except (KeyError, TypeError, ValueError):
+        with np.errstate(all="ignore"):
+            a = np.array(valid_pts, dtype=float)
+            xy, t = a[:, :2], a[:, 2]
+            L = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+            if not np.isfinite(L[-1]) or L[-1] < SHAPE_HASH_MIN_PATH_PX:
+                return None
+            s = np.linspace(0.0, L[-1], SHAPE_HASH_POINTS)
+            x, y, tt = np.interp(s, L, xy[:, 0]), np.interp(s, L, xy[:, 1]), np.interp(s, L, t)
+            tt = (tt - tt[0]) / max(tt[-1] - tt[0], 1e-9) - 0.5
+            x, y = x - x.mean(), y - y.mean()
+            rms_val = (x**2 + y**2).mean()
+            if not np.isfinite(rms_val) or rms_val <= 0.0:
+                return None
+            rms = float(np.sqrt(rms_val))
+            if not np.isfinite(rms) or rms <= 0.0:
+                return None
+            if _SHAPE_PLANES is None:
+                seed = int.from_bytes(hashlib.sha256(SECRET_KEY + b":shape_simhash").digest()[:8], "big")
+                _SHAPE_PLANES = np.random.default_rng(seed).standard_normal((64, 3 * SHAPE_HASH_POINTS))
+            norm_vec = np.concatenate([x / rms, y / rms, tt * 2.0])
+            if not np.all(np.isfinite(norm_vec)):
+                return None
+            bits = (_SHAPE_PLANES @ norm_vec) > 0
+            return f"{int.from_bytes(np.packbits(bits, bitorder='little').tobytes(), 'little'):016x}"
+    except Exception:
         return None
-    if not np.all(np.isfinite(a)):
-        return None
-    xy, t = a[:, :2], a[:, 2]
-    L = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
-    if L[-1] < SHAPE_HASH_MIN_PATH_PX:
-        return None
-    s = np.linspace(0.0, L[-1], SHAPE_HASH_POINTS)
-    x, y, tt = np.interp(s, L, xy[:, 0]), np.interp(s, L, xy[:, 1]), np.interp(s, L, t)
-    tt = (tt - tt[0]) / max(tt[-1] - tt[0], 1e-9) - 0.5
-    x, y = x - x.mean(), y - y.mean()
-    rms = float(np.sqrt((x**2 + y**2).mean()))
-    if rms <= 0.0:
-        return None
-    if _SHAPE_PLANES is None:
-        seed = int.from_bytes(hashlib.sha256(SECRET_KEY + b":shape_simhash").digest()[:8], "big")
-        _SHAPE_PLANES = np.random.default_rng(seed).standard_normal((64, 3 * SHAPE_HASH_POINTS))
-    bits = (_SHAPE_PLANES @ np.concatenate([x / rms, y / rms, tt * 2.0])) > 0
-    return f"{int.from_bytes(np.packbits(bits, bitorder='little').tobytes(), 'little'):016x}"
 
 
 # --- GLOBAL WARMUP ---
@@ -113,6 +136,22 @@ STUTTER_MIN_PEAK_DENSITY = 0.22
 SHORT_TRACE_MAX_POINTS = 40
 SHORT_TRACE_WEAK_RISK_CAP = 45.0
 SHORT_TRACE_EXACT_LINE = 0.9999
+
+# v0.12.0: Ultra-kısa izlerde (3-10 nokta, N < 11) türev ve eğrilik istatistikleri dejenere olur:
+# 1) İvme varyansı (Kural 4.C): N noktada N-2 ivme değeri oluşur. N=3'te len(a)=1 olduğu için
+#    acceleration_var = 0 (serbestlik derecesi 0) çıkar ve tek başına haksız +65 ekler.
+# 2) Nöromüsküler Jerk (Kural 4.D): N-3 jerk örneği oluşur. N=3'te jerk örneği 0'dır (avg_jerk=0.0
+#    varsayılanına düşer), N=4'te yalnızca 1 örnektir. 8-12 Hz fizyolojik insan titremesini (100 ms periyot,
+#    30 ms örneklemede 3-4 nokta) en az iki tam döngüde yakalamak ve ortalama jerk'i anlamlı hesaplamak
+#    için en az N >= 11 (8 jerk örneği) gerekir.
+# 3) Eğrilik (Kural 4.J): features.py ve curvature.rs içinde durma artefaktlarını filtreleyen gated adımı
+#    CURVATURE_MIN_GATED_POINTS = 10 hareketli nokta (N >= 11) şartına bağlıdır. N < 11 iken gated=None
+#    kalır; N=4'te tek eğrilik farkından dolayı curvature_rate_var = 0 çıkarak analitik Bézier (0.90) sınıfına girer.
+# Bu nedenlerle N < SHORT_TRACE_DERIVATIVE_MIN_POINTS (11) olan ve matematiksel kusursuz doğru (straightness >=
+# SHORT_TRACE_EXACT_LINE) olmayan izlerde Kural 4.C, 4.D ve 4.J katkıları #38a weak_trace_risk havuzuna
+# yönlendirilir. Böylece tek başlarına BLOCK (+65) üretmek yerine 45.0 tavanında (gri bölge) kalıp PoW challenge
+# (details['short_trace_gated']=True) tetiklerler.
+SHORT_TRACE_DERIVATIVE_MIN_POINTS = 11
 
 
 # Hızlı gerçek yazarlar (parmaklar örtüşürken) ortalama up->down aralığını 25 ms altına indirir; ama aralıkları
@@ -356,13 +395,14 @@ def analyze_behavior(
         and features.get("mouse_points", 0) < 3
         and not has_capacitive_data
         and (features["click_count"] > 0 or features["key_count"] > 0)
-        and (features.get("screen_width", 0) >= 1024 or features.get("is_mobile_gpu_mismatch", False))
     ):
-        # Fare hareketi olmayan (0-2 nokta) masaüstü klavye/tık botu sahte touch_supported=True ile aşağıdaki
-        # `not is_touch` bloğunu (+50 / +40 / +60) tamamen atlıyordu. Dokunma kanıtı yoksa bayrak geçersizdir:
-        # oturum masaüstü olarak yeniden sınıflanır ve normal masaüstü kurallarına girer. Ek ceza YOK: dokunmatik
-        # ekranlı dizüstü / Surface ve iPad + donanım klavyesi gerçekten touch_supported=true bildirip dokunma olayı
-        # üretmeyebilir; +65 bu meşru kullanıcıların %71-100'ünü engelliyordu (sentetik ölçüm, v0.10.8 sonrası).
+        # Fare hareketi olmayan (0-2 nokta) klavye/tık botu sahte touch_supported=True ile aşağıdaki
+        # `not is_touch` bloğunu (+50 / +40 / +60) atlıyordu (v0.12.0: < 1024 px ekranlarda da geçerli). Dokunma
+        # kanıtı yoksa bayrak geçersizdir: oturum masaüstü olarak yeniden sınıflanır ve normal masaüstü
+        # kurallarına girer. Ek ceza YOK: dokunmatik ekranlı dizüstü / Surface ve iPad + donanım klavyesi
+        # gerçekten touch_supported=true bildirip dokunma olayı üretmeyebilir; +65 bu meşru kullanıcıların
+        # %71-100'ünü engelliyordu (sentetik ölçüm, v0.10.8 sonrası); bu kullanıcılar klavye-only gri alanına
+        # (+40, PoW) yönlendirilir.
         reasons.append("Spoofed touch_supported flag without capacitive touch telemetry.")
         is_touch = False
         features["touch_supported"] = False
@@ -498,6 +538,8 @@ def analyze_behavior(
         if features["total_distance"] > 30 and features["acceleration_var"] < 1.5e-5 and not is_touch:
             risk_add = 65.0 * acc_multiplier
             total_risk += risk_add
+            if features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS and features["straightness"] < SHORT_TRACE_EXACT_LINE:
+                weak_trace_risk += risk_add
             reasons.append(
                 f"Unnatural polynomial acceleration curve detected (acceleration_var: {features['acceleration_var']:.7f}) [+{risk_add:.1f}]."
             )
@@ -506,6 +548,8 @@ def analyze_behavior(
         if features["total_distance"] > 50 and features["avg_jerk"] < avg_jerk_thresh and not is_touch:
             risk_add = 65.0 * acc_multiplier
             total_risk += risk_add
+            if features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS and features["straightness"] < SHORT_TRACE_EXACT_LINE:
+                weak_trace_risk += risk_add
             reasons.append(
                 f"Unnatural mathematical smoothness: Missing physiological 8-12Hz Jerk tremor (avg_jerk: {features['avg_jerk']:.7f}) [+{risk_add:.1f}]."
             )
@@ -590,6 +634,8 @@ def analyze_behavior(
         if curvature_score >= curvature_thresh and features["total_distance"] > 30 and not is_touch:
             risk_add = 65.0 * acc_multiplier
             total_risk += risk_add
+            if features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS and features["straightness"] < SHORT_TRACE_EXACT_LINE:
+                weak_trace_risk += risk_add
             reasons.append(
                 f"Synthetic differential curvature profile detected (curvature_score: {curvature_score:.2f}, rate_var: {features.get('curvature_rate_var', 0.0):.6f}) [+{risk_add:.1f}]."
             )
@@ -604,7 +650,7 @@ def analyze_behavior(
             weak_trace_gated = True
             reasons.append(
                 f"Insufficient trajectory evidence: {features['mouse_points']}-point trace; straightness/FFT/"
-                f"sub-movement contribution capped at {SHORT_TRACE_WEAK_RISK_CAP:.1f} (gray area)."
+                f"sub-movement/derivative contribution capped at {SHORT_TRACE_WEAK_RISK_CAP:.1f} (gray area)."
             )
 
     # 4.5 Tıklama – İmleç Uzamsal Hizalaması (Click-to-Cursor Spatial Check)

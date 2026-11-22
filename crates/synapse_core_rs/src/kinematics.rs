@@ -49,9 +49,9 @@ impl Default for RawTelemetry {
             keystrokes: Vec::new(),
             detailed_keystrokes: Vec::new(),
             webdriver: false,
-            screen_width: 1024.0,
-            screen_height: 768.0,
-            screen_valid: true,
+            screen_width: 0.0,
+            screen_height: 0.0,
+            screen_valid: false,
             plugins_length: 1,
             touch_supported: false,
             max_touch_points: 0,
@@ -131,12 +131,12 @@ impl Default for ExtractedFeatures {
             key_interval_avg: 0.0,
             key_interval_var: 0.0,
             webdriver: false,
-            screen_valid: true,
+            screen_valid: false,
             scroll_count: 0,
             terminal_decel_ratio: 1.0,
             plugins_length: 1,
             touch_supported: false,
-            screen_width: 1024.0,
+            screen_width: 0.0,
             spectral_purity: 0.0,
             spectral_entropy: 1.0,
             submovement_count: 0,
@@ -218,14 +218,15 @@ pub fn compute_kinematics(raw: &RawTelemetry) -> ExtractedFeatures {
         let count = touch_radii.len() as f64;
         let avg_r: f64 = touch_radii.iter().sum::<f64>() / count;
         let var_r: f64 = touch_radii.iter().map(|&r| (r - avg_r).powi(2)).sum::<f64>() / count;
-        feat.avg_touch_radius = avg_r;
-        feat.touch_radius_var = var_r;
+        feat.avg_touch_radius = if avg_r.is_finite() { avg_r } else { 0.0 };
+        feat.touch_radius_var = if var_r.is_finite() { var_r } else { 0.0 };
     } else {
         feat.touch_event_count = explicit_touch_moves + raw.touch_click_count;
     }
     if !touch_forces.is_empty() {
         let count = touch_forces.len() as f64;
-        feat.avg_touch_force = touch_forces.iter().sum::<f64>() / count;
+        let avg_f = touch_forces.iter().sum::<f64>() / count;
+        feat.avg_touch_force = if avg_f.is_finite() { avg_f } else { 0.0 };
     }
 
     // 1.6 Tap Hold Time Biometrics (touchend - touchstart duration)
@@ -234,8 +235,8 @@ pub fn compute_kinematics(raw: &RawTelemetry) -> ExtractedFeatures {
         let count = raw.tap_durations.len() as f64;
         let avg_tap: f64 = raw.tap_durations.iter().sum::<f64>() / count;
         let var_tap: f64 = raw.tap_durations.iter().map(|&d| (d - avg_tap).powi(2)).sum::<f64>() / count;
-        feat.avg_tap_duration = avg_tap;
-        feat.tap_duration_var = var_tap;
+        feat.avg_tap_duration = if avg_tap.is_finite() { avg_tap } else { 0.0 };
+        feat.tap_duration_var = if var_tap.is_finite() { var_tap } else { 0.0 };
     }
 
     // 2. Event counters
@@ -419,25 +420,74 @@ pub fn compute_kinematics(raw: &RawTelemetry) -> ExtractedFeatures {
         }
     }
 
+    // Rule (4): After parsing, no feature may be NaN/Inf; if a computation still overflows, it yields the same finite fallback in both languages.
+    if !feat.total_distance.is_finite() { feat.total_distance = 0.0; }
+    if !feat.straightness.is_finite() { feat.straightness = 1.0; }
+    if !feat.avg_velocity.is_finite() { feat.avg_velocity = 0.0; }
+    if !feat.max_velocity.is_finite() { feat.max_velocity = 0.0; }
+    if !feat.velocity_var.is_finite() { feat.velocity_var = 0.0; }
+    if !feat.avg_acceleration.is_finite() { feat.avg_acceleration = 0.0; }
+    if !feat.acceleration_var.is_finite() { feat.acceleration_var = 0.0; }
+    if !feat.avg_jerk.is_finite() { feat.avg_jerk = 0.0; }
+    if !feat.dt_var.is_finite() { feat.dt_var = 0.0; }
+    if !feat.terminal_decel_ratio.is_finite() { feat.terminal_decel_ratio = 1.0; }
+    if !feat.spectral_purity.is_finite() { feat.spectral_purity = 0.0; }
+    if !feat.spectral_entropy.is_finite() { feat.spectral_entropy = 1.0; }
+    if !feat.curvature_score.is_finite() { feat.curvature_score = 0.0; }
+    if !feat.mean_curvature.is_finite() { feat.mean_curvature = 0.0; }
+    if !feat.curvature_var.is_finite() { feat.curvature_var = 0.0; }
+    if !feat.curvature_rate_var.is_finite() { feat.curvature_rate_var = 0.0; }
+    if !feat.avg_dwell_time.is_finite() { feat.avg_dwell_time = 0.0; }
+    if !feat.dwell_time_var.is_finite() { feat.dwell_time_var = 0.0; }
+    if !feat.avg_flight_time.is_finite() { feat.avg_flight_time = 0.0; }
+    if !feat.flight_time_var.is_finite() { feat.flight_time_var = 0.0; }
+    if !feat.digraph_entropy.is_finite() { feat.digraph_entropy = 0.5; }
+    if !feat.keystroke_score.is_finite() { feat.keystroke_score = 0.0; }
+    if !feat.avg_tap_duration.is_finite() { feat.avg_tap_duration = 0.0; }
+    if !feat.tap_duration_var.is_finite() { feat.tap_duration_var = 0.0; }
+    if !feat.avg_touch_radius.is_finite() { feat.avg_touch_radius = 0.0; }
+    if !feat.touch_radius_var.is_finite() { feat.touch_radius_var = 0.0; }
+    if !feat.avg_touch_force.is_finite() { feat.avg_touch_force = 0.0; }
+    if !feat.device_pixel_ratio.is_finite() { feat.device_pixel_ratio = 1.0; }
+    if !feat.motion_variance.is_finite() { feat.motion_variance = 0.0; }
+    if !feat.screen_width.is_finite() { feat.screen_width = 0.0; }
+    if !feat.key_interval_avg.is_finite() { feat.key_interval_avg = 0.0; }
+    if !feat.key_interval_var.is_finite() { feat.key_interval_var = 0.0; }
+
     feat
 }
 
 fn compute_spectral_features(velocities: &[f64], avg_vel: f64, feat: &mut ExtractedFeatures) {
     let n = velocities.len();
+    if n == 0 {
+        feat.spectral_purity = 0.0;
+        feat.spectral_entropy = 1.0;
+        return;
+    }
     let num_freqs = n / 2 + 1;
     let mut psd = Vec::with_capacity(num_freqs);
 
     let v_centered: Vec<f64> = velocities.iter().map(|&v| v - avg_vel).collect();
 
-    // RFFT via direct discrete evaluation (optimal for N < 300)
+    // v0.12.0: precompute twiddle factors cos/sin(2*pi*j/n) for j in 0..n once per call.
+    // Inner loop indexes by (k * t) % n, eliminating all transcendental trig calls from O(n^2) inner loop.
+    let mut twiddle_cos = Vec::with_capacity(n);
+    let mut twiddle_sin = Vec::with_capacity(n);
+    let step = 2.0 * std::f64::consts::PI / (n as f64);
+    for j in 0..n {
+        let angle = step * (j as f64);
+        twiddle_cos.push(angle.cos());
+        twiddle_sin.push(angle.sin());
+    }
+
+    // RFFT via twiddle-indexed discrete evaluation
     for k in 0..num_freqs {
         let mut re = 0.0;
         let mut im = 0.0;
-        let angle_factor = 2.0 * f64::consts::PI * (k as f64) / (n as f64);
         for (t, &val) in v_centered.iter().enumerate() {
-            let angle = angle_factor * (t as f64);
-            re += val * angle.cos();
-            im -= val * angle.sin();
+            let idx = (k * t) % n;
+            re += val * twiddle_cos[idx];
+            im -= val * twiddle_sin[idx];
         }
         psd.push(re * re + im * im);
     }

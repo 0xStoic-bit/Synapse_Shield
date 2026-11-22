@@ -1,5 +1,5 @@
 /**
- * Synapse Shield SDK v0.11.0 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
+ * Synapse Shield SDK v0.12.0 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
  * Next-Gen Open-Source Behavioral Biometrics & Bot Mitigation Engine (Desktop + Mobile SDK v2.0)
  */
 
@@ -65,6 +65,21 @@
       if ((hashArray[fullBytes] >> 4) !== 0) return false;
     }
     return true;
+  }
+
+  // Checks whether a request body can be resent on an HTTP 429 PoW retry
+  function canResendBody(body) {
+    if (body === undefined || body === null) return true;
+    if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) return false;
+    if (typeof body === "object" && typeof body.getReader === "function") return false;
+    if (typeof body === "object" && typeof body.pipe === "function") return false;
+    if (typeof body === "string") return true;
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return true;
+    if (typeof FormData !== "undefined" && body instanceof FormData) return true;
+    if (typeof Blob !== "undefined" && body instanceof Blob) return true;
+    if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) return true;
+    if (typeof body === "object" && (body.constructor === Object || Array.isArray(body))) return true;
+    return false;
   }
 
   // Frequent digraphs for client-side zero-PII linguistic scoring
@@ -629,16 +644,20 @@
           return await this.submit(url, false, powData, true);
         }
 
+        const challenge = [data, data?.detail, data?.extra].find(
+          (c) => c && typeof c === "object" && c.status === "challenge_required"
+        );
+
         // Handle Smart Challenge (PoW) on Gray Area Classification
-        if (data.status === "challenge_required" && !retryWithPoW) {
+        if (challenge && !retryWithPoW) {
           console.log("[Synapse Shield] Gray area detected. Solving PoW challenge in background...");
 
           // 1. Concurrently fetch a fresh challenge to prevent Replay Attack rejection
           const refreshPromise = this.refreshChallenge();
 
           // 2. Solve PoW in background without freezing UI
-          const diff = data.pow_difficulty || 4;
-          const powNonce = await this.solvePoW(data.pow_salt, diff);
+          const diff = challenge.pow_difficulty || 4;
+          const powNonce = await this.solvePoW(challenge.pow_salt, diff);
           console.log("[Synapse Shield] PoW solved. Preparing secure retry...");
 
           // 3. Ensure fresh challenge is fetched
@@ -648,7 +667,7 @@
           await this._alignTelemetryForRetry();
 
           // Retry with fresh challenge token and valid PoW data
-          return await this.submit(url, true, { nonce: powNonce, salt: data.pow_salt });
+          return await this.submit(url, true, { nonce: powNonce, salt: challenge.pow_salt });
         }
 
         // Reset telemetry after successful completion or terminal response
@@ -689,25 +708,99 @@
       const patterns = Array.isArray(urlPatterns) ? urlPatterns : [urlPatterns];
 
       window.fetch = async (input, init = {}) => {
-        let url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+        let url = typeof input === "string" ? input : (input && input.url ? input.url : (input && input.href ? input.href : String(input || "")));
         const shouldProtect = patterns.some((p) => {
           if (p instanceof RegExp) return p.test(url);
           return typeof p === "string" && url.includes(p);
         });
 
-        if (shouldProtect) {
-          try {
-            const token = await this.getToken();
-            let headers = init.headers ? new Headers(init.headers) : (typeof input === "object" && input.headers ? new Headers(input.headers) : new Headers());
-            if (!headers.has("X-Synapse-Token")) {
-              headers.set("X-Synapse-Token", token);
-            }
-            init = { ...init, headers };
-          } catch (err) {
-            console.warn("[Synapse Shield] Failed to auto-attach X-Synapse-Token to fetch:", err);
-          }
+        if (!shouldProtect) {
+          return originalFetch(input, init);
         }
-        return originalFetch(input, init);
+
+        let fetchInit = init ? { ...init } : {};
+        let headers = fetchInit.headers
+          ? new Headers(fetchInit.headers)
+          : (typeof input === "object" && input && input.headers ? new Headers(input.headers) : new Headers());
+
+        try {
+          const token = await this.getToken();
+          if (!headers.has("X-Synapse-Token")) {
+            headers.set("X-Synapse-Token", token);
+          }
+          fetchInit.headers = headers;
+        } catch (err) {
+          console.warn("[Synapse Shield] Failed to auto-attach X-Synapse-Token to fetch:", err);
+        }
+
+        let requestBody = fetchInit.body;
+        if (requestBody === undefined && typeof Request !== "undefined" && input instanceof Request) {
+          requestBody = input.body;
+        }
+
+        const response = await originalFetch(input, fetchInit);
+
+        if (response.status !== 429) {
+          if (response.ok) {
+            this.reset();
+            this.refreshChallenge();
+          }
+          return response;
+        }
+
+        // 429 challenge_required handling
+        if (!canResendBody(requestBody)) {
+          return response;
+        }
+
+        let data = null;
+        try {
+          const clone = response.clone();
+          data = await clone.json();
+        } catch (_) {}
+
+        const challenge = [data, data?.detail, data?.extra].find(
+          (c) => c && typeof c === "object" && c.status === "challenge_required"
+        );
+
+        if (!challenge || typeof challenge.pow_salt !== "string" || !challenge.pow_salt) {
+          return response;
+        }
+
+        // 1. Concurrently fetch a fresh challenge to prevent Replay Attack rejection
+        const refreshPromise = this.refreshChallenge();
+
+        // 2. Solve PoW in background without freezing UI
+        const diff = challenge.pow_difficulty || 4;
+        const powNonce = await this.solvePoW(challenge.pow_salt, diff);
+
+        // 3. Ensure fresh challenge is fetched
+        await refreshPromise;
+
+        // 4. Age the fresh challenge briefly and fit the telemetry into its window
+        await this._alignTelemetryForRetry();
+
+        // 5. Generate fresh single-use token
+        const payload = this.getPayload();
+        this.currentChallenge = null;
+        this.refreshChallenge();
+        const freshToken = payload.token;
+
+        // Prepare retry headers
+        const retryHeaders = new Headers(headers);
+        retryHeaders.set("X-Synapse-Token", freshToken);
+        retryHeaders.set("X-Synapse-Pow-Nonce", String(powNonce));
+        retryHeaders.set("X-Synapse-Pow-Salt", challenge.pow_salt);
+
+        const retryInit = { ...fetchInit, headers: retryHeaders };
+        const retryResponse = await originalFetch(input, retryInit);
+
+        if (retryResponse.ok) {
+          this.reset();
+          this.refreshChallenge();
+        }
+
+        return retryResponse;
       };
     },
 
@@ -723,16 +816,100 @@
         });
 
         if (shouldProtect) {
+          config._synapseProtected = true;
           try {
             const token = await this.getToken();
             config.headers = config.headers || {};
-            config.headers["X-Synapse-Token"] = token;
+            if (typeof config.headers.set === "function") {
+              config.headers.set("X-Synapse-Token", token);
+            } else {
+              config.headers["X-Synapse-Token"] = token;
+            }
           } catch (err) {
             console.warn("[Synapse Shield] Failed to auto-attach X-Synapse-Token to Axios:", err);
           }
         }
         return config;
       });
+
+      const handle429Retry = async (status, data, config) => {
+        if (!config || !config._synapseProtected || config._synapseRetried) {
+          return null;
+        }
+        if (!canResendBody(config.data)) {
+          return null;
+        }
+        const challenge = [data, data?.detail, data?.extra].find(
+          (c) => c && typeof c === "object" && c.status === "challenge_required"
+        );
+        if (!challenge || typeof challenge.pow_salt !== "string" || !challenge.pow_salt) {
+          return null;
+        }
+
+        // 1. Concurrently fetch fresh challenge
+        const refreshPromise = this.refreshChallenge();
+
+        // 2. Solve PoW in background
+        const diff = challenge.pow_difficulty || 4;
+        const powNonce = await this.solvePoW(challenge.pow_salt, diff);
+
+        // 3. Ensure fresh challenge is fetched
+        await refreshPromise;
+
+        // 4. Align telemetry for retry
+        await this._alignTelemetryForRetry();
+
+        // 5. Generate fresh single-use token
+        const payload = this.getPayload();
+        this.currentChallenge = null;
+        this.refreshChallenge();
+        const freshToken = payload.token;
+
+        const retryConfig = {
+          ...config,
+          _synapseRetried: true,
+          headers: typeof config.headers?.set === "function" ? config.headers : { ...(config.headers || {}) },
+        };
+        if (typeof retryConfig.headers.set === "function") {
+          retryConfig.headers.set("X-Synapse-Token", freshToken);
+          retryConfig.headers.set("X-Synapse-Pow-Nonce", String(powNonce));
+          retryConfig.headers.set("X-Synapse-Pow-Salt", challenge.pow_salt);
+        } else {
+          retryConfig.headers["X-Synapse-Token"] = freshToken;
+          retryConfig.headers["X-Synapse-Pow-Nonce"] = String(powNonce);
+          retryConfig.headers["X-Synapse-Pow-Salt"] = challenge.pow_salt;
+        }
+
+        const retryFn = axiosInstance.request || axiosInstance;
+        const retryRes = await retryFn(retryConfig);
+        if (retryRes && retryRes.status >= 200 && retryRes.status < 300) {
+          this.reset();
+          this.refreshChallenge();
+        }
+        return retryRes;
+      };
+
+      axiosInstance.interceptors.response.use(
+        async (response) => {
+          if (response.status === 429) {
+            const retried = await handle429Retry(response.status, response.data, response.config);
+            if (retried) return retried;
+          }
+          if (response.config && response.config._synapseProtected && response.status >= 200 && response.status < 300) {
+            this.reset();
+            this.refreshChallenge();
+          }
+          return response;
+        },
+        async (error) => {
+          if (error && error.response && error.response.status === 429) {
+            const config = error.config || error.response.config;
+            const retried = await handle429Retry(error.response.status, error.response.data, config);
+            if (retried) return retried;
+          }
+          return Promise.reject(error);
+        }
+      );
     },
   };
 

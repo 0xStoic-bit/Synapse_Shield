@@ -20,9 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from synapse_shield.privacy import sanitize_telemetry
-from synapse_shield.storage import get_storage
+from synapse_shield.storage import NonceResult, get_storage, normalize_nonce_result
 
 logger = logging.getLogger("synapse_shield")
+
+NONCE_STORE_UNAVAILABLE = "NONCE_STORE_UNAVAILABLE"
+REPLAY_DETECTED_REASON = "Yeniden Oynatma Saldırısı: Bu token zaten kullanıldı! (Replay Detected)"
 
 DB_FILE = os.environ.get("SYNAPSE_DB_PATH", os.path.join(tempfile.gettempdir(), "synapse_shield.db"))
 
@@ -261,9 +264,12 @@ def verify_and_consume_token(
 
     # 2. Replay Attack Koruması: ÖNCE NONCE'U TÜKET (Probe & Retry engeli)
     # Hızlı gelen veya zaman yolculuğu yapan isteklerde dahi token hemen harcanmalı!
-    is_valid_nonce = get_storage().consume_nonce(nonce, ttl_sec=120)
-    if not is_valid_nonce:
-        return False, "Yeniden Oynatma Saldırısı: Bu token zaten kullanıldı! (Replay Detected)", {}
+    raw_nonce_res = get_storage().consume_nonce(nonce, ttl_sec=120)
+    nonce_res = normalize_nonce_result(raw_nonce_res)
+    if nonce_res == NonceResult.UNAVAILABLE:
+        return False, NONCE_STORE_UNAVAILABLE, {}
+    if nonce_res != NonceResult.FRESH:
+        return False, REPLAY_DETECTED_REASON, {}
 
     # Telemetri tip doğrulaması nonce TÜKETİLDİKTEN sonra yapılır: bozuk gövdeli bir istek de
     # challenge'ı yakar, böylece aynı challenge ile "düzeltip tekrar dene" (Probe & Retry) olmaz.
@@ -442,4 +448,5 @@ def verify_and_consume_pow(salt: str, nonce: str, client_ip: str | None = None, 
         return False
 
     pow_key = f"pow:{salt}:{nonce}"
-    return get_storage().consume_nonce(pow_key, ttl_sec=120)
+    pow_res = get_storage().consume_nonce(pow_key, ttl_sec=120)
+    return normalize_nonce_result(pow_res) == NonceResult.FRESH

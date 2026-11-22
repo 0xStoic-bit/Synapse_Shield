@@ -2,7 +2,9 @@
 
 Optional native acceleration for the Python package: kinematic and keystroke feature extraction, differential curvature (AVX2 / NEON with a scalar fallback) and an in-memory nonce / ban cache. Exposed to Python through PyO3.
 
-The Python package works without it (pure-Python fallback), but the published wheels include it. Python and Rust must produce the same features to within 1e-5; `tests/test_rust_python_parity.py` enforces this.
+The Python package works without it (pure-Python fallback), but the published wheels include it. Python and Rust must produce the same features to within 1e-5; `tests/test_rust_python_parity.py` and `tests/test_v0120_parse_parity.py` (missing / malformed `browser`, NaN, Infinity and out-of-range values) enforce this.
+
+A panic never takes the worker down: release builds use `panic = "unwind"`, the module exports `PanicException`, and every Python call site catches it (`synapse_shield._native.NATIVE_ERRORS`) and falls back to Python or to the database. The in-memory nonce cache stores fixed-size 128-bit digests and is capped (1 M nonces per bucket, 100 k bans); above the cap it stops caching and the SQLite / Redis store decides.
 
 ## Build
 

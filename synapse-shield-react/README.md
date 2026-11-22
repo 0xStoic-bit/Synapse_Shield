@@ -31,11 +31,14 @@ export function LoginForm() {
 
     const res = await fetch('/api/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Synapse-Token': payload.token, // canonical token header
+      },
       body: JSON.stringify({
         username,
         password,
-        synapse_token: payload.token,
+        // token: payload.token, // or in JSON body as 'token' (or 'synapse_token' compatibility alias)
       }),
     });
 
@@ -66,9 +69,9 @@ export function LoginForm() {
 }
 ```
 
-### Using the Form Shield Component (`SynapseProtect`)
+### Telemetry Shield Component (`SynapseProtect`)
 
-For traditional HTML form submissions:
+`<SynapseProtect />` mounts passive telemetry listeners inside your React component tree. Note that backend adapters require JSON bodies or `X-Synapse-Token` headers (traditional non-JS form POSTs are not gated). To submit protected form data, use `submitProtected()` or fetch with `X-Synapse-Token`:
 
 ```tsx
 import React from 'react';
@@ -76,11 +79,10 @@ import { SynapseProtect } from 'synapse-shield-react';
 
 export function CommentForm() {
   return (
-    <form action="/api/comment" method="POST">
+    <div>
       <SynapseProtect />
-      <textarea name="comment" placeholder="Write a comment..." />
-      <button type="submit">Submit</button>
-    </form>
+      {/* Component mounts biometric telemetry listeners into this view */}
+    </div>
   );
 }
 ```
@@ -95,7 +97,7 @@ const { submitProtected } = useSynapseShield();
 const res = await submitProtected('/api/login', (p) => ({
   username,
   password,
-  synapse_token: p.token,
+  token: p.token,         // canonical body token (or via X-Synapse-Token header; 'synapse_token' alias accepted)
   pow_salt: p.pow_salt,   // set only on the retry
   pow_nonce: p.pow_nonce, // the server middleware reads both from the top level of the JSON body
 }));
@@ -123,7 +125,7 @@ export default function Page() {
 
 ---
 
-## Features (v0.11.0)
+## Features (v0.12.0)
 
 - **Automatic PoW Challenge Solving (v0.10.8):** `submitProtected()` solves a gray-area `challenge_required` (HTTP 429) Proof-of-Work and retries exactly once; `solvePow()` is exported for custom flows.
 - **Universal Keystroke Zero-PII Shield (v0.10.4):** Automatic client-side masking of all single-character inputs (`rawKey.length === 1 -> "masked"`) and sensitive fields, local digraph frequency computation (`is_freq_digraph`), transmitting zero raw text or PII across the wire (GDPR & KVKK compliant).

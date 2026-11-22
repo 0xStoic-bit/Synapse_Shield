@@ -245,9 +245,63 @@ def test_ipad_hardware_keyboard_user_is_not_blocked():
     assert _block_rate(sessions) <= 0.05
 
 
-def test_ipad_portrait_below_desktop_width_is_unaffected():
-    for seed in range(20):
+SMALL_SCREENS = [(360, 800), (390, 844), (412, 915), (800, 600), (820, 1180), (1023, 768)]
+
+
+@pytest.mark.parametrize("screen_w,screen_h", SMALL_SCREENS)
+@pytest.mark.parametrize("points", [0, 1, 2])
+def test_small_screen_click_macro_with_spoofed_touch_flag_is_penalized(screen_w, screen_h, points):
+    tel = {
+        "mouse_movements": [{"x": 100 + i, "y": 200, "t": 2000 + 16 * i} for i in range(points)],
+        "clicks": [{"x": 100, "y": 200, "t": 2400}],
+        "keystrokes": [],
+        "scrolls": [],
+        "browser": dict(BROWSER, screen_width=screen_w, screen_height=screen_h, touch_supported=True, max_touch_points=5),
+    }
+    score, classification, reasons, _ = analyze_behavior(tel)
+    assert SPOOF_REASON in reasons and classification == "Bot" and score >= 50.0, (score, reasons)
+
+
+@pytest.mark.parametrize("screen_w,screen_h", SMALL_SCREENS)
+def test_small_screen_ime_bot_with_spoofed_touch_flag_is_caught(screen_w, screen_h, no_env_pow):
+    downs = [100.0, 210.0, 385.0, 480.0, 710.0, 855.0]
+    ime_keys = [{"key": "Unidentified", "down": t, "up": t + 2.0} for t in downs]
+    tel = {
+        "mouse_movements": [],
+        "clicks": [],
+        "keystrokes": ime_keys,
+        "scrolls": [],
+        "browser": dict(BROWSER, screen_width=screen_w, screen_height=screen_h, touch_supported=True, max_touch_points=5),
+    }
+    score, _, reasons, details = analyze_behavior(tel)
+    assert SPOOF_REASON in reasons
+    assert score >= 35.0
+    assert details["features"]["touch_supported"] is False
+    for i, enable_pow in enumerate((False, True)):
+        d = _decide(tel, f"198.19.12.{i + 1}", enable_pow=enable_pow)
+        assert not d.allowed, (enable_pow, d.action, d.bot_score)
+
+
+def test_real_phone_session_with_single_tap_keeps_touch():
+    tel = {
+        "mouse_movements": [],
+        "clicks": [{"x": 195, "y": 422, "t": 500, "source": "touch", "r": 11, "tap_duration_ms": 95}],
+        "keystrokes": [],
+        "scrolls": [],
+        "browser": dict(BROWSER, screen_width=390, screen_height=844, touch_supported=True, max_touch_points=5),
+    }
+    score, classification, reasons, details = analyze_behavior(tel)
+    assert details["features"]["touch_supported"] is True
+    assert SPOOF_REASON not in reasons
+
+
+def test_ipad_portrait_keyboard_only_user_is_reclassified_and_not_blocked():
+    sessions = []
+    for seed in range(200):
         tel = _with_touch_flag(_human_keyboard_only_session(seed), screen_width=820, screen_height=1180,
                                max_touch_points=5, webgl_renderer="Apple GPU")
-        _, _, reasons, _ = analyze_behavior(tel)
-        assert SPOOF_REASON not in reasons
+        score, cls, reasons, details = analyze_behavior(tel)
+        assert SPOOF_REASON in reasons
+        assert details["features"]["touch_supported"] is False
+        sessions.append(tel)
+    assert _block_rate(sessions) <= 0.05

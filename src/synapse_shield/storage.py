@@ -13,6 +13,7 @@ Supports:
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
 import hmac
 import json
@@ -22,7 +23,9 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
+
+from ._native import NATIVE_ERRORS
 
 try:
     from . import synapse_core_rs
@@ -64,19 +67,71 @@ def client_strike_key(ip: str | None, user_agent: str | None, secret_key: bytes 
     return "c_" + hmac.HMAC(secret_key, raw, digestmod=hashlib.sha256).hexdigest()[:32]
 
 
+class NonceResult(str, Enum):
+    """Result of single-use nonce consumption.
+
+    - FRESH: First time seen, recorded successfully.
+    - REPLAY: Already consumed within the TTL window (Replay Attack).
+    - UNAVAILABLE: Underlying storage engine failed (e.g. database lock/I/O error).
+    """
+
+    FRESH = "FRESH"
+    REPLAY = "REPLAY"
+    UNAVAILABLE = "UNAVAILABLE"
+
+    def __bool__(self) -> bool:
+        return self is NonceResult.FRESH
+
+
+_WARNED_INVALID_NONCE_TYPES: set[type] = set()
+
+
+def normalize_nonce_result(res: Any) -> NonceResult:
+    """Normalize a nonce consumption result from a StorageBackend.
+
+    Provides backward compatibility for custom or legacy storage backends that still
+    return a raw boolean (True -> FRESH, False -> REPLAY).
+    """
+    if isinstance(res, NonceResult):
+        return res
+    # Strict boolean check (in Python, bool is a subclass of int, but True/False identities are exact)
+    if res is True:
+        return NonceResult.FRESH
+    if res is False:
+        return NonceResult.REPLAY
+    # Unknown result must never become FRESH (fail-safe to prevent replay bypasses).
+    # Logs a warning once per invalid return type and safely maps to UNAVAILABLE.
+    res_type = type(res)
+    if res_type not in _WARNED_INVALID_NONCE_TYPES:
+        _WARNED_INVALID_NONCE_TYPES.add(res_type)
+        logger.warning(
+            "Custom storage backend returned unexpected consume_nonce result %r of type %s; "
+            "mapping safely to NonceResult.UNAVAILABLE",
+            res,
+            res_type.__name__,
+        )
+    return NonceResult.UNAVAILABLE
+
+
 # Hard upper bound on the process-local fallback stores (trajectory fingerprints, client strikes) of the
 # StorageBackend base class. Applies within the TTL too; when full, the oldest keys are evicted first.
 MEMORY_STORE_MAX_KEYS = 100_000
+
+# Hard upper bound on the in-memory fallback tracker for nonces that encountered transient storage outages.
+# Prevents memory leak during sustained outages; oldest expiry entries are dropped first when exceeded.
+MAX_UNAVAILABLE_NONCES = 10_000
 
 
 class StorageBackend(ABC):
     """Abstract base class for Synapse Shield storage providers."""
 
     @abstractmethod
-    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> bool:
-        """
-        Record a nonce. Returns True if this is the first time the nonce is seen (valid).
-        Returns False if already consumed (Replay Attack detected).
+    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> NonceResult:
+        """Record a nonce.
+
+        Returns NonceResult.FRESH if this is the first time the nonce is seen (valid).
+        Returns NonceResult.REPLAY if already consumed (Replay Attack detected).
+        Returns NonceResult.UNAVAILABLE if the storage backend is locked or failed.
         """
         pass
 
@@ -211,6 +266,7 @@ class SQLiteStorageBackend(StorageBackend):
         self._client_strikes_l1: dict[str, deque] = {}
         self._ip_ban_cache: dict[str, tuple[bool, float]] = {}
         self._session_telemetry_l1: dict[str, deque] = {}
+        self._unavailable_nonces: dict[str, float] = {}
         self._last_nonce_cleanup = 0.0
         self._lock = threading.Lock()
         self._ensure_tables()
@@ -241,7 +297,7 @@ class SQLiteStorageBackend(StorageBackend):
                 if active_bans and synapse_core_rs is not None:
                     synapse_core_rs.hydrate_bans_rs(active_bans)
                     logger.debug("Hydrated %d active IP bans into Rust L1 cache", len(active_bans))
-        except Exception as e:
+        except NATIVE_ERRORS as e:
             logger.warning("Failed to hydrate IP bans from SQLite to Rust L1: %s", e)
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -336,8 +392,24 @@ class SQLiteStorageBackend(StorageBackend):
         except Exception as e:
             logger.warning(f"SQLite table initialization warning: {e}")
 
+    def _prune_unavailable_nonces(self, now: float) -> None:
+        """Prune expired entries and enforce MAX_UNAVAILABLE_NONCES capacity.
+
+        Must be called while holding self._lock.
+        """
+        expired = [k for k, exp in self._unavailable_nonces.items() if exp <= now]
+        for k in expired:
+            del self._unavailable_nonces[k]
+        overflow = len(self._unavailable_nonces) - MAX_UNAVAILABLE_NONCES
+        if overflow > 0:
+            oldest_keys = sorted(self._unavailable_nonces, key=self._unavailable_nonces.get)[:overflow]
+            for k in oldest_keys:
+                del self._unavailable_nonces[k]
+
     def _cleanup_expired_nonces(self):
         now = time.time()
+        with self._lock:
+            self._prune_unavailable_nonces(now)
         if now - getattr(self, "_last_nonce_cleanup", 0.0) < 60.0:
             return
         self._last_nonce_cleanup = now
@@ -348,18 +420,27 @@ class SQLiteStorageBackend(StorageBackend):
         except Exception as e:
             logger.warning(f"SQLite nonce cleanup failed: {e}")
 
-    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> bool:
+    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> NonceResult:
+        # Check if this nonce was previously marked UNAVAILABLE during a transient failure.
+        # If so, Rust/Python L1 cache might have marked it, so we bypass L1 fast-reject.
+        now = time.time()
+        was_unavailable = False
+        with self._lock:
+            exp = self._unavailable_nonces.pop(nonce, None)
+            if exp is not None and exp > now:
+                was_unavailable = True
+
         # L1 Accelerated: Check local worker's Rust cache first (Fast Reject)
-        if HAS_RUST_CORE and synapse_core_rs is not None:
+        if not was_unavailable and HAS_RUST_CORE and synapse_core_rs is not None:
             try:
                 if not bool(synapse_core_rs.consume_nonce_rs(nonce)):
-                    return False
-            except Exception as e:
+                    return NonceResult.REPLAY
+            except NATIVE_ERRORS as e:
                 logger.warning("Rust consume_nonce_rs failed (%s), falling back to SQLite", e)
 
         # Write-through to SQLite disk to prevent multi-worker (split-brain) Replay Attacks
         self._cleanup_expired_nonces()
-        now_sec = int(time.time())
+        now_sec = int(now)
         try:
             with self._get_connection() as conn:
                 conn.execute(
@@ -367,12 +448,21 @@ class SQLiteStorageBackend(StorageBackend):
                     (nonce, now_sec + ttl_sec),
                 )
                 conn.commit()
-            return True
+            return NonceResult.FRESH
         except sqlite3.IntegrityError:
-            return False
+            return NonceResult.REPLAY
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+            logger.error(f"SQLite consume_nonce operational/database error: {e}")
+            with self._lock:
+                self._unavailable_nonces[nonce] = now + ttl_sec
+                self._prune_unavailable_nonces(now)
+            return NonceResult.UNAVAILABLE
         except Exception as e:
             logger.error(f"SQLite consume_nonce error: {e}")
-            return False
+            with self._lock:
+                self._unavailable_nonces[nonce] = now + ttl_sec
+                self._prune_unavailable_nonces(now)
+            return NonceResult.UNAVAILABLE
 
     def is_ip_banned(self, ip: str) -> bool:
         # L1 Accelerated: Nanosecond Rust Hash Lookup (~15 ns)
@@ -380,7 +470,7 @@ class SQLiteStorageBackend(StorageBackend):
             try:
                 if bool(synapse_core_rs.is_ip_banned_rs(ip)):
                     return True
-            except Exception as e:
+            except NATIVE_ERRORS as e:
                 logger.warning("Rust is_ip_banned_rs failed (%s), falling back to SQLite", e)
 
         # L1 Fast Negative/Positive Cache (İkincil disk okumalarını önler)
@@ -410,8 +500,8 @@ class SQLiteStorageBackend(StorageBackend):
                         if remaining > 0 and HAS_RUST_CORE and synapse_core_rs is not None:
                             try:
                                 synapse_core_rs.ban_ip_rs(ip, remaining)
-                            except Exception:
-                                pass
+                            except NATIVE_ERRORS as e:
+                                logger.warning("Rust ban_ip_rs hydration error: %s", e)
                         with self._lock:
                             self._ip_ban_cache[ip] = (True, now + remaining)
                         return True
@@ -438,7 +528,7 @@ class SQLiteStorageBackend(StorageBackend):
         if HAS_RUST_CORE and synapse_core_rs is not None:
             try:
                 synapse_core_rs.ban_ip_rs(ip, duration_sec)
-            except Exception as e:
+            except NATIVE_ERRORS as e:
                 logger.warning("Rust ban_ip_rs error: %s", e)
 
         # 2. Persist to SQLite for restart survival
@@ -464,7 +554,7 @@ class SQLiteStorageBackend(StorageBackend):
         if HAS_RUST_CORE and synapse_core_rs is not None:
             try:
                 synapse_core_rs.unban_ip_rs(ip)
-            except Exception as e:
+            except NATIVE_ERRORS as e:
                 logger.warning("Rust unban_ip_rs error: %s", e)
 
         # 2. Remove from SQLite
@@ -643,7 +733,7 @@ class SQLiteStorageBackend(StorageBackend):
         if HAS_RUST_CORE and synapse_core_rs is not None:
             try:
                 synapse_core_rs.clear_state_engine_rs()
-            except Exception as e:
+            except NATIVE_ERRORS as e:
                 logger.warning("Rust clear_state_engine_rs error: %s", e)
 
         try:
@@ -664,6 +754,7 @@ class SQLiteStorageBackend(StorageBackend):
             self._client_strikes_l1.clear()
             self._ip_ban_cache.clear()
             self._session_telemetry_l1.clear()
+            self._unavailable_nonces.clear()
 
     def record_and_get_request_count(self, ip: str, window_sec: int = 10) -> int:
         now = time.time()
@@ -794,24 +885,24 @@ class RedisStorageBackend(StorageBackend):
                     "Lütfen 'pip install synapse-shield[redis]' veya 'pip install redis' çalıştırın."
                 )
 
-    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> bool:
-        """Atomic SET key 1 EX ttl NX - returns True if key was set, False if already existed."""
+    def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> NonceResult:
+        """Atomic SET key 1 EX ttl NX - returns FRESH if key was set, REPLAY if already existed."""
         try:
             key = f"synapse:nonce:{nonce}"
             res = self.client.set(key, "1", ex=ttl_sec, nx=True)
-            return bool(res)
+            if res:
+                return NonceResult.FRESH
+            return NonceResult.REPLAY
         except Exception as e:
-            # Deliberate FAIL-OPEN (availability over strict cross-pod replay protection): while Redis is
-            # unreachable, nonces are consumed in this pod's local SQLite only. Replay inside one pod is
-            # still caught, but the same token replayed against a *different* pod during the outage is
-            # accepted once per pod (bounded by the 60 s token lifetime and by the client binding hash).
-            # Nonces consumed locally are not copied back to Redis when it recovers, so the window can
-            # extend up to the token lifetime past recovery. A fail-closed switch was not added here: a
-            # False return is reported as REPLAY and counted as a bot strike, so an outage would turn
-            # into strikes and IP bans for every user; doing it safely needs a distinct "nonce store
-            # unavailable" result (503, no strike) in tokens.py/core.py/main.py.
+            # While Redis is unreachable, fall back to SQLite.
+            # If the fallback also fails, return UNAVAILABLE so the request can be retried (503) without a strike.
             logger.warning("Redis consume_nonce failed (%s), falling back to SQLite", e)
-            return self.fallback.consume_nonce(nonce, ttl_sec=ttl_sec)
+            try:
+                fb_res = self.fallback.consume_nonce(nonce, ttl_sec=ttl_sec)
+                return normalize_nonce_result(fb_res)
+            except Exception as fb_err:
+                logger.error("Fallback consume_nonce also failed (%s)", fb_err)
+                return NonceResult.UNAVAILABLE
 
     def is_ip_banned(self, ip: str) -> bool:
         try:

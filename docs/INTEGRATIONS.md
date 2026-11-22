@@ -77,14 +77,20 @@ Route guards or application-wide middleware:
 
 ```python
 from litestar import Litestar, post
-from synapse_shield.litestar import synapse_guard, LitestarSynapseMiddleware
+from synapse_shield.litestar import (
+    synapse_guard,
+    LitestarSynapseMiddleware,
+    SYNAPSE_EXCEPTION_HANDLERS,
+)
 
 @post("/api/checkout", guards=[synapse_guard(max_risk_score=40.0)])
 async def checkout(data: dict) -> dict:
     return {"status": "success"}
 
+# Register SYNAPSE_EXCEPTION_HANDLERS for top-level 429 challenge response parity with middleware
 app = Litestar(
     route_handlers=[checkout],
+    exception_handlers=SYNAPSE_EXCEPTION_HANDLERS,
     middleware=[LitestarSynapseMiddleware(protected_paths=["/api/auth"], max_risk_score=50.0)],
 )
 ```
@@ -145,7 +151,7 @@ else:                                    # "block"
 | :--- | :--- | :--- |
 | React / Next.js | [`synapse-shield-react`](../synapse-shield-react/README.md) | Yes, `submitProtected()` |
 | Vue 3 / Nuxt 3 | [`synapse-shield-vue`](../synapse-shield-vue/README.md) | Yes, `submitProtected()` |
-| Plain JavaScript | `synapse_shield/static/synapse-sdk.js` | Only `submit()` to `/api/score`; `protectFetch` / `protectAxios` do **not** solve it |
+| Plain JavaScript | `synapse_shield/static/synapse-sdk.js` | Yes, `submit()`, `protectFetch()`, `protectAxios()` |
 
 All three run the same Zero-PII contract: only standard named keys (`Enter`, `Backspace`, arrow keys, …) are sent by name, every other key is sent as `"masked"`, sensitive fields are fully masked, and autofill / paste / IME input is recorded only as `input_events: [{t, kind}]` with no content.
 
@@ -159,9 +165,10 @@ export function LoginForm() {
 
   async function onSubmit(e) {
     e.preventDefault();
+    // Canonical authentication: X-Synapse-Token header (or body 'token' / 'synapse_token' compatibility alias)
     const res = await submitProtected("/api/login", (p) => ({
       username, password,
-      synapse_token: p.token,
+      token: p.token,         // canonical body field (or via X-Synapse-Token header; 'synapse_token' alias accepted)
       pow_salt: p.pow_salt,   // set only on the proof-of-work retry
       pow_nonce: p.pow_nonce,
     }));
@@ -170,7 +177,7 @@ export function LoginForm() {
 }
 ```
 
-`<SynapseProtect />` is a drop-in component for forms; see the [package README](../synapse-shield-react/README.md).
+`<SynapseProtect />` mounts telemetry listeners in the component tree; requests must be submitted via `submitProtected()` or fetch with `X-Synapse-Token` (server adapters require JSON or headers, not classic form POSTs). See the [package README](../synapse-shield-react/README.md).
 
 ### Vue 3 / Nuxt 3
 
@@ -187,7 +194,9 @@ const username = ref(""), password = ref("");
 async function onSubmit() {
   const res = await submitProtected("/api/login", (p) => ({
     username: username.value, password: password.value,
-    synapse_token: p.token, pow_salt: p.pow_salt, pow_nonce: p.pow_nonce,
+    token: p.token,         // canonical body field (or via X-Synapse-Token header; 'synapse_token' alias accepted)
+    pow_salt: p.pow_salt,
+    pow_nonce: p.pow_nonce,
   }));
 }
 </script>

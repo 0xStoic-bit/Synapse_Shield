@@ -48,6 +48,8 @@ synapse-shield run --port 8000
 synapse-shield doctor
 ```
 
+> **在反向代理后升级到 0.12？** 客户端 IP 现在只从 `SYNAPSE_PROXY_HEADER` 指定的请求头读取（默认 `x-forwarded-for`）。使用 Cloudflare 时请设置 `SYNAPSE_PROXY_HEADER=cf-connecting-ip`，否则所有访客都会显示为 Cloudflare 的 IP（[详情](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/CONFIGURATION.md)）。
+
 <details>
 <summary><b>Docker</b></summary>
 
@@ -101,14 +103,14 @@ app.add_middleware(SynapseShieldMiddleware, protected_paths=["/api/login"])
 
 完成。没有有效令牌或看起来像自动化的 `/api/login` 请求，会在到达你的代码之前被拒绝。
 
-> 当服务器不确定时，会返回 `429 challenge_required` 并要求后台工作量证明。React 和 Vue SDK 会自动完成（`submitProtected()`）；原生 JS 的 `protectFetch` 不会自动完成，请自行处理该响应或改用它们（[详情](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/INTEGRATIONS.md#proof-of-work-challenges)）。
+> 当服务器不确定时，会返回 `429 challenge_required` 并要求后台工作量证明。React 和 Vue SDK（`submitProtected()`）以及原生 JS（`submit()`、`protectFetch()`）均会在后台自动完成（[详情](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/INTEGRATIONS.md#proof-of-work-challenges)）。
 
 ## 用户的实际体验
 
 | 情况 | 结果 |
 | :--- | :--- |
 | 普通访客（鼠标、触屏、触控板） | 直接通过，无感知 |
-| 纯键盘或读屏软件用户、交互非常短 | 后台完成一次简短的工作量证明后通过（由 React / Vue SDK 处理） |
+| 纯键盘或读屏软件用户、交互非常短 | 后台完成一次简短的工作量证明后通过（三个浏览器 SDK 均会自动处理） |
 | 脚本机器人、无头浏览器、重放请求 | 被拦截 |
 
 想先在真实流量上试运行而不拦截任何人？请使用 [影子模式](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/SHADOW_MODE.md)。

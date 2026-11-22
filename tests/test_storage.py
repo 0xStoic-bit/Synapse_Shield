@@ -10,6 +10,7 @@ Validates:
 from unittest.mock import MagicMock, patch
 
 from synapse_shield.storage import (
+    NonceResult,
     SQLiteStorageBackend,
     RedisStorageBackend,
     get_storage,
@@ -24,11 +25,11 @@ def test_sqlite_nonce_deduplication(tmp_path):
 
     nonce = "unique_nonce_12345"
 
-    # İlk kullanım geçerli olmalı
-    assert backend.consume_nonce(nonce, ttl_sec=120) is True
+    # A5: consume_nonce returns NonceResult enum instead of bool; keep anti-replay check
+    assert backend.consume_nonce(nonce, ttl_sec=120) == NonceResult.FRESH
 
     # İkinci kullanım (Replay Attack) reddedilmeli
-    assert backend.consume_nonce(nonce, ttl_sec=120) is False
+    assert backend.consume_nonce(nonce, ttl_sec=120) == NonceResult.REPLAY
 
 
 def test_sqlite_ip_ban_and_expiration(tmp_path):
@@ -76,12 +77,13 @@ def test_sqlite_clear_all(tmp_path):
     backend.ban_ip("1.2.3.4", duration_sec=60)
 
     assert backend.is_ip_banned("1.2.3.4") is True
-    assert backend.consume_nonce("nonce_abc", ttl_sec=120) is False
+    # A5: consume_nonce returns NonceResult enum instead of bool; keep anti-replay check
+    assert backend.consume_nonce("nonce_abc", ttl_sec=120) == NonceResult.REPLAY
 
     backend.clear_all()
 
     assert backend.is_ip_banned("1.2.3.4") is False
-    assert backend.consume_nonce("nonce_abc", ttl_sec=120) is True
+    assert backend.consume_nonce("nonce_abc", ttl_sec=120) == NonceResult.FRESH
 
 
 def test_redis_nonce_deduplication():
@@ -92,10 +94,11 @@ def test_redis_nonce_deduplication():
 
     backend = RedisStorageBackend(redis_url="redis://localhost:6379/0", client=mock_redis)
 
-    assert backend.consume_nonce("token_999", ttl_sec=120) is True
+    # A5: consume_nonce returns NonceResult enum instead of bool; keep anti-replay check
+    assert backend.consume_nonce("token_999", ttl_sec=120) == NonceResult.FRESH
     mock_redis.set.assert_called_with("synapse:nonce:token_999", "1", ex=120, nx=True)
 
-    assert backend.consume_nonce("token_999", ttl_sec=120) is False
+    assert backend.consume_nonce("token_999", ttl_sec=120) == NonceResult.REPLAY
 
 
 def test_redis_ip_ban_and_unban():

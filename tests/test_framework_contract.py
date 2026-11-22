@@ -611,3 +611,218 @@ def test_litestar_unavailable_raises_import_error(monkeypatch):
         ls_mod.synapse_guard()
     with pytest.raises(ImportError, match="Litestar is required"):
         ls_mod.LitestarSynapseMiddleware(app=None)
+
+
+# --------------------------------------------------------------------------------------------
+# A3 & A7 Parity Contract Tests
+# --------------------------------------------------------------------------------------------
+
+
+def _sdk_lookup_challenge(body: dict | None) -> dict | None:
+    """Mirrors the SDK defence-in-depth challenge extraction logic."""
+    if not isinstance(body, dict):
+        return None
+    for candidate in [body, body.get("detail"), body.get("extra")]:
+        if isinstance(candidate, dict) and candidate.get("status") == "challenge_required":
+            return candidate
+    return None
+
+
+def test_all_adapters_accept_synapse_token_alias(flask_client, fastapi_client, sanic_client, litestar_client):
+    """A7 Contract: Every adapter accepts body 'synapse_token' as an alias of 'token'."""
+    def _hdrs():
+        return {"User-Agent": f"agent-{uuid.uuid4().hex}"}
+
+    # 1. Flask (/deco and /mw/login)
+    tok = make_token()
+    r = flask_client.post("/deco", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"Flask deco failed: {r.get_json()}"
+    tok = make_token()
+    r = flask_client.post("/mw/login", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"Flask mw failed: {r.get_json()}"
+
+    # 2. FastAPI (/deco and /mw/login)
+    tok = make_token()
+    r = fastapi_client.post("/deco", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"FastAPI deco failed: {r.text}"
+    tok = make_token()
+    r = fastapi_client.post("/mw/login", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"FastAPI mw failed: {r.text}"
+
+    # 3. Sanic (/deco and /mw/login)
+    tok = make_token()
+    r = _sanic_post(sanic_client, "/deco", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status == 200, f"Sanic deco failed: {r.text}"
+    tok = make_token()
+    r = _sanic_post(sanic_client, "/mw/login", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status == 200, f"Sanic mw failed: {r.text}"
+
+    # 4. Litestar (/guard and /mw/login)
+    tok = make_token()
+    r = litestar_client.post("/guard", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"Litestar guard failed: {r.text}"
+    tok = make_token()
+    r = litestar_client.post("/mw/login", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"Litestar mw failed: {r.text}"
+
+    # 5. Raw ASGI
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from synapse_shield.asgi import SynapseShieldASGIMiddleware
+
+    raw_app = FastAPI()
+
+    @raw_app.post("/test")
+    async def raw_ep():
+        return {"ok": True}
+
+    raw_c = TestClient(SynapseShieldASGIMiddleware(raw_app, protected_paths=["/test"]))
+    tok = make_token()
+    r = raw_c.post("/test", json={"synapse_token": tok}, headers=_hdrs())
+    assert r.status_code == 200, f"ASGI mw failed: {r.text}"
+
+    # 6. Django
+    pytest.importorskip("django")
+    from unittest.mock import MagicMock
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure(SYNAPSE_SHIELD_PROTECTED_PATHS=["/test"], SYNAPSE_SHIELD_MAX_RISK=50.0)
+    from synapse_shield.django import SynapseShieldMiddleware as DjangoMiddleware
+
+    dmw = DjangoMiddleware(get_response=lambda req: "OK")
+    dmw.protected_paths = ["/test"]
+    tok = make_token()
+    req = MagicMock(
+        path="/test",
+        method="POST",
+        body=json.dumps({"synapse_token": tok}).encode(),
+        META={"REMOTE_ADDR": "127.0.0.1", "CONTENT_TYPE": "application/json", "HTTP_USER_AGENT": f"agent-{uuid.uuid4().hex}"},
+    )
+    assert dmw.process_request(req) is None, "Django mw must accept synapse_token"
+
+
+def test_header_wins_over_synapse_token_alias(fastapi_client):
+    """A7 Contract: Header token always takes precedence over body tokens."""
+    valid_tok = make_token()
+    r = fastapi_client.post("/deco", json={"synapse_token": "invalid_forged_token"}, headers={"X-Synapse-Token": valid_tok})
+    assert r.status_code == 200
+
+
+def test_all_adapters_challenge_429_contract(flask_client, fastapi_client, sanic_client, litestar_client):
+    """A3 Contract: 429 challenge returns challenge fields in body/detail, top-level parity where possible."""
+    from unittest.mock import AsyncMock, patch
+    from synapse_shield.core import SynapseDecision
+
+    mock_challenge_decision = SynapseDecision(
+        allowed=False,
+        status_code=429,
+        action="challenge",
+        challenge_data={
+            "status": "challenge_required",
+            "pow_salt": "forced_salt.1800000000000.3.abc",
+            "pow_difficulty": 3,
+            "challenge_required": True,
+        },
+        headers={"X-Synapse-Decision": "challenge"},
+    )
+    expected_top_level = mock_challenge_decision.to_dict()
+
+    # 1. Flask (both /deco and /mw/login return top-level)
+    with patch("synapse_shield.flask.evaluate_synapse_request_sync", return_value=mock_challenge_decision):
+        for path in ["/deco", "/mw/login"]:
+            r = flask_client.post(path, json={"token": "dummy"})
+            assert r.status_code == 429
+            data = r.get_json()
+            assert data == expected_top_level, f"Flask {path} top-level mismatch"
+            lookup = _sdk_lookup_challenge(data)
+            assert lookup["status"] == "challenge_required"
+            assert lookup["pow_salt"] == "forced_salt.1800000000000.3.abc"
+            assert lookup["pow_difficulty"] == 3
+
+    # 2. FastAPI (FastAPI decorator must return JSONResponse at top-level; mw already does)
+    with patch("synapse_shield.middleware.evaluate_synapse_request", new=AsyncMock(return_value=mock_challenge_decision)):
+        for path in ["/deco", "/mw/login"]:
+            r = fastapi_client.post(path, json={"token": "dummy"})
+            assert r.status_code == 429
+            data = r.json()
+            assert data == expected_top_level, f"FastAPI {path} must match top-level ASGI challenge shape"
+            lookup = _sdk_lookup_challenge(data)
+            assert lookup["status"] == "challenge_required"
+            assert lookup["pow_salt"] == "forced_salt.1800000000000.3.abc"
+            assert lookup["pow_difficulty"] == 3
+
+    # 3. Sanic
+    with patch("synapse_shield.sanic.evaluate_synapse_request", new=AsyncMock(return_value=mock_challenge_decision)):
+        for path in ["/deco", "/mw/login"]:
+            r = _sanic_post(sanic_client, path, json={"token": "dummy"})
+            assert r.status == 429
+            data = r.json
+            assert data == expected_top_level, f"Sanic {path} top-level mismatch"
+            lookup = _sdk_lookup_challenge(data)
+            assert lookup["status"] == "challenge_required"
+            assert lookup["pow_salt"] == "forced_salt.1800000000000.3.abc"
+            assert lookup["pow_difficulty"] == 3
+
+    # 4. Litestar (/mw/login returns top-level; /guard returns 429 with fields under detail)
+    with patch("synapse_shield.litestar.evaluate_synapse_request", new=AsyncMock(return_value=mock_challenge_decision)):
+        with patch("synapse_shield.asgi.evaluate_synapse_request", new=AsyncMock(return_value=mock_challenge_decision)):
+            r_mw = litestar_client.post("/mw/login", json={"token": "dummy"})
+            assert r_mw.status_code == 429
+            data_mw = r_mw.json()
+            assert data_mw == expected_top_level, "Litestar middleware top-level mismatch"
+            lookup_mw = _sdk_lookup_challenge(data_mw)
+            assert lookup_mw["status"] == "challenge_required"
+
+            r_guard = litestar_client.post("/guard", json={"token": "dummy"})
+            assert r_guard.status_code == 429
+            data_guard = r_guard.json()
+            lookup_guard = _sdk_lookup_challenge(data_guard)
+            assert lookup_guard is not None, f"Litestar guard response not parseable by SDK lookup: {data_guard}"
+            assert lookup_guard["status"] == "challenge_required"
+            assert lookup_guard["pow_salt"] == "forced_salt.1800000000000.3.abc"
+            assert lookup_guard["pow_difficulty"] == 3
+
+    # 5. Raw ASGI
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from synapse_shield.asgi import SynapseShieldASGIMiddleware
+
+    raw_app = FastAPI()
+
+    @raw_app.post("/test")
+    async def raw_ep():
+        return {"ok": True}
+
+    raw_c = TestClient(SynapseShieldASGIMiddleware(raw_app, protected_paths=["/test"]))
+    with patch("synapse_shield.asgi.evaluate_synapse_request", new=AsyncMock(return_value=mock_challenge_decision)):
+        r = raw_c.post("/test", json={"token": "dummy"})
+        assert r.status_code == 429
+        data = r.json()
+        assert data == expected_top_level
+        lookup = _sdk_lookup_challenge(data)
+        assert lookup["status"] == "challenge_required"
+
+    # 6. Django
+    pytest.importorskip("django")
+    from unittest.mock import MagicMock
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure(SYNAPSE_SHIELD_PROTECTED_PATHS=["/test"], SYNAPSE_SHIELD_MAX_RISK=50.0)
+    from synapse_shield.django import SynapseShieldMiddleware as DjangoMiddleware
+
+    dmw = DjangoMiddleware(get_response=lambda req: "OK")
+    dmw.protected_paths = ["/test"]
+    req = MagicMock(
+        path="/test",
+        method="POST",
+        body=json.dumps({"token": "dummy"}).encode(),
+        META={"REMOTE_ADDR": "127.0.0.1", "CONTENT_TYPE": "application/json"},
+    )
+    with patch("synapse_shield.django.evaluate_synapse_request_sync", return_value=mock_challenge_decision):
+        resp = dmw.process_request(req)
+        assert resp.status_code == 429
+        data = json.loads(resp.content.decode())
+        assert data == expected_top_level
+        lookup = _sdk_lookup_challenge(data)
+        assert lookup["status"] == "challenge_required"
+

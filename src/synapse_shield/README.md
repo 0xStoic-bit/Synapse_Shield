@@ -12,7 +12,8 @@ Module map for contributors. Users should start with the [main README](../../REA
 | `engine.py` | `analyze_behavior`: turns features into a 0-100 risk score with reasons (rules, session invariance, short-trace limits, CNN in shadow) |
 | `models.py` | NumPy 1D-CNN; weight resolution (`SYNAPSE_WEIGHTS_PATH` or bundled) and `SYNAPSE_CNN_MODE` |
 | `fingerprint.py` | Keyed trajectory fingerprint for replay detection |
-| `storage.py` | Nonces, strikes, bans, device penalties, session history, fingerprints; SQLite (default) and Redis backends |
+| `storage.py` | Nonces, strikes, bans, device penalties, session history, fingerprints; SQLite (default) and Redis backends. Nonce checks return `NonceResult` (FRESH / REPLAY / UNAVAILABLE): a storage error becomes HTTP 503 `NONCE_STORE_UNAVAILABLE`, never a replay |
+| `_native.py` | `NATIVE_ERRORS`: the exceptions every call into the Rust core catches before falling back to Python, including the core's `PanicException` (it does not derive from `Exception`) |
 | `privacy.py` | Server-side Zero-PII guard: masks any typed character that still reaches the server |
 | `rules.py`, `cohort.py` | Stable rule codes and shadow-mode cohorts |
 | `metrics.py` | Prometheus counters |

@@ -154,6 +154,29 @@ describe("React submitProtected - PoW retry", () => {
     expect(limited.status).toBe(429);
     expect(server.submits).toHaveLength(2);
   }, 20000);
+
+  it("solves and retries once when 429 challenge fields are nested under detail (defence in depth)", async () => {
+    const detailChallenge = {
+      status_code: 429,
+      detail: {
+        status: "challenge_required",
+        action: "challenge",
+        pow_difficulty: 2,
+        pow_salt: SIGNED_SALT,
+      },
+    };
+    const { submits } = installServer([
+      { status: 429, body: detailChallenge },
+      { status: 200, body: { status: "allowed" } },
+    ]);
+    mounted = await mountHook();
+    const res = await submit(mounted.api());
+    expect(res.status).toBe(200);
+    expect(submits).toHaveLength(2);
+    expect(submits[0].body.pow_nonce).toBeUndefined();
+    expect(submits[1].body.pow_salt).toBe(SIGNED_SALT);
+    expect(submits[1].body.pow_nonce).toBeDefined();
+  }, 20000);
 });
 
 // End-to-end against the real Python server verifier: salt from generate_pow_salt, nonce from the React solver,

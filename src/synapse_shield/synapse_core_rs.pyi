@@ -79,6 +79,19 @@ def clear_state_engine_rs() -> None:
 
 def get_state_engine_stats_rs() -> dict[str, int]:
     """
-    Return telemetry metrics: current_bucket_nonces, previous_bucket_nonces, active_ip_bans.
+    Return telemetry metrics: current_bucket_nonces, previous_bucket_nonces, active_ip_bans,
+    capacity_dropped_nonces, capacity_dropped_bans.
     """
+    ...
+
+def _set_state_engine_limits_for_tests_rs(max_bucket_nonces: int, max_ip_bans: int) -> None:
+    """Set in-memory capacity limits for test scenarios (test helper only)."""
+    ...
+
+def _panic_for_tests_rs() -> None:
+    """Trigger a Rust panic for FFI boundary tests (only reachable in tests)."""
+    ...
+
+class PanicException(BaseException):
+    """Exception raised by PyO3 when a Rust panic unwinds across FFI."""
     ...

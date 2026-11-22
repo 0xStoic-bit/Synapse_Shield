@@ -19,7 +19,7 @@ Back to the [documentation index](README.md).
 | `SYNAPSE_SECRET_KEY` | Signs challenges and keys every HMAC (device penalty, trajectory fingerprint, shape hash). If unset, a key is generated and kept in a local file. **Every server/pod must share the same value**, otherwise tokens and replay checks only work on the pod that issued them. Rotating it forgets at most ~1 hour of replay fingerprints and 60 s of device penalties. |
 | `SYNAPSE_ADMIN_SECRET` | Protects admin endpoints (`/api/clear`, metrics, log export, dashboard console). Admin endpoints return the same 401 for every failure; the reason (`not configured` / `invalid` / `missing`) is written to the `synapse_shield.main` logger. |
 | `SYNAPSE_REDIS_URL` | Needed when you run more than one worker or server, so nonces, strikes and bans are shared (see [Storage](#storage-redis-and-logs)). |
-| `SYNAPSE_TRUSTED_PROXIES` | Behind a load balancer or CDN, list its addresses so the real client IP is read from `CF-Connecting-IP` / `X-Forwarded-For`. Default `127.0.0.1,::1,localhost`; CIDR ranges are accepted. |
+| `SYNAPSE_TRUSTED_PROXIES` | Behind a load balancer or CDN, list its addresses so the real client IP is read from the configured `SYNAPSE_PROXY_HEADER` (default `X-Forwarded-For`). Default `127.0.0.1,::1,localhost`; CIDR ranges are accepted. |
 
 ## Detection policy
 
@@ -81,8 +81,11 @@ What is processed, stored and for how long: [Privacy notes for operators](PRIVAC
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
+| `SYNAPSE_PROXY_HEADER` | `x-forwarded-for` | Which forwarding header to trust when the peer is in `SYNAPSE_TRUSTED_PROXIES`. Values: `x-forwarded-for`, `forwarded`, `x-real-ip`, `cf-connecting-ip` (case-insensitive). Only the selected header is evaluated; all other forwarding headers are strictly ignored. |
 | `SYNAPSE_CORS_ORIGINS` | none | Comma-separated origins allowed to call the built-in server. |
-| `SYNAPSE_DEV_MODE` | `0` | `1` adds common localhost origins to CORS and lets requests from localhost use admin endpoints and the dashboard console without the admin secret. Local development only. |
+| `SYNAPSE_DEV_MODE` | `0` | `1` adds common localhost origins to CORS and lets requests from clean loopback raw sockets use admin endpoints and the dashboard console without the admin secret. Requests carrying any forwarding header are refused bypass. Local development only. |
+
+> **Upgrade note (v0.12.0 breaking change):** Earlier versions looked up `CF-Connecting-IP`, `X-Real-IP`, and `X-Forwarded-For` in an implicit priority order. To eliminate header injection and IP spoofing risks, Synapse Shield now strictly evaluates **only** the single header specified by `SYNAPSE_PROXY_HEADER` (defaulting to `x-forwarded-for`). Cloudflare deployments must set `SYNAPSE_PROXY_HEADER=cf-connecting-ip`. Nginx reverse proxy deployments configured with `proxy_set_header X-Real-IP` must set `SYNAPSE_PROXY_HEADER=x-real-ip` or configure and rely on `X-Forwarded-For`.
 
 ## Prometheus metrics
 

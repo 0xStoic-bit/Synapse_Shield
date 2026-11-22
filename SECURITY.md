@@ -6,9 +6,11 @@ Synapse Shield is currently in active production development. We strongly recomm
 
 | Version | Supported          | Status |
 | ------- | ------------------ | ------ |
-| 0.10.x  | :white_check_mark: | **Current Stable** (Zero-PII keystroke shield, client binding, Rust core) |
-| 0.9.x   | :warning:          | Maintenance Only (Critical Security Patches) |
-| < 0.9.0 | :x:                | End of Life (Unsupported) |
+| 0.12.x  | :white_check_mark: | **Current Stable** |
+| 0.11.x  | :x:                | Upgrade to 0.12.x: the security fixes below are not backported |
+| < 0.11.0 | :x:               | End of Life (Unsupported) |
+
+> **0.12.0 security fixes (upgrade recommended):** a behavioural-layer bypass on phone-width screens with a spoofed touch flag; client IP spoofing through forwarding headers behind a reverse proxy (and a `SYNAPSE_DEV_MODE` admin bypass through a local proxy); verdict differences between the native Rust core and the Python fallback for malformed telemetry; storage errors being treated as replays. **Breaking:** the client IP is now read only from the header named in `SYNAPSE_PROXY_HEADER` (default `x-forwarded-for`); Cloudflare deployments must set `SYNAPSE_PROXY_HEADER=cf-connecting-ip`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 > **Browser SDK note:** SDK builds up to and including 0.10.4 can send typed characters in clear text for multi-unit keys (emoji, Turkish `İ`, ligature keys). Starting with 0.10.5, the server masks every key that is not on a closed allow-list of control keys (`Enter`, `ArrowLeft`, `F1`–`F24`, …) after token verification, so older clients no longer leak text past the gateway. Upgrading the SDK is still recommended.
 

@@ -78,7 +78,7 @@ def shield_protect_sanic(
                 pass
 
             if not token and isinstance(body, dict):
-                token = body.get("token")
+                token = body.get("token") or body.get("synapse_token")
             if not pow_nonce and isinstance(body, dict):
                 pow_nonce = body.get("pow_nonce")
             if not pow_salt and isinstance(body, dict):
@@ -185,7 +185,7 @@ class SynapseSanicMiddleware:
             pass
 
         if not token and isinstance(body, dict):
-            token = body.get("token")
+            token = body.get("token") or body.get("synapse_token")
         if not pow_nonce and isinstance(body, dict):
             pow_nonce = body.get("pow_nonce")
         if not pow_salt and isinstance(body, dict):

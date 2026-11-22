@@ -132,7 +132,7 @@ def main():
         asyncio.run(run_redteam())
     elif args.command == "telemetry":
         try:
-            from . import synapse_core_rs
+            from . import _native, synapse_core_rs
 
             if synapse_core_rs:
                 import json
@@ -142,7 +142,7 @@ def main():
                 print(json.dumps(stats, indent=2))
             else:
                 print("synapse_core_rs is not available.")
-        except Exception as e:
+        except _native.NATIVE_ERRORS as e:
             print(f"Error reading telemetry: {e}")
     elif args.command == "doctor":
         try:

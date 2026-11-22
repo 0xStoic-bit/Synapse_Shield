@@ -142,3 +142,19 @@ data/external/
 
 # Günlük/dış inceleme raporları yalnızca yerelde tutulur (ör. 12.11.2026_today.md)
 *_today.md
+
+# Yamalanmamış açık kaydı ve dev.to/Reddit taslakları yalnızca yerelde tutulur
+aciklar.md
+devto_*.md
+devto_assets/
+reddit_*.md
+synapse_shield_argon_4_medium_gemini_ajan_sistemi.md
+synapse_shield_kurallar_ve_skill_ler.md
+
+# Yalnızca yerelde tutulan çalışma dosyaları (asla commit edilmez)
+AGENTS.md
+SYNAPSE_SHIELD_SISTEM_VE_AJAN_REHBERI.md
+benchmark.md
+komutlar.txt
+scripts/run_claude_agent.py
+yapilanlar_kullanici_yokken.md

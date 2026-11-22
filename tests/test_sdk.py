@@ -19,7 +19,7 @@ def test_sdk_static_serving():
     assert response.status_code == 200
     assert "application/javascript" in response.headers.get("content-type", "")
     content = response.text
-    assert "Synapse Shield SDK v0.11.0" in content
+    assert "Synapse Shield SDK v0.12.0" in content
     assert "safeBtoa" in content
     assert "solvePoW" in content
     assert "touchstart" in content
@@ -224,12 +224,13 @@ def test_pow_replay_attack_rejection_on_reused_token(mock_predict):
 def test_mobile_touch_telemetry_support(mock_predict):
     """Verify that mobile telemetry with touch events avoids missing mouse and plugin false positives."""
     # When a mobile user taps the screen, SDK captures touchstart and touchmove points into mouseMovements
+    # Payloads without touch fields are the A1 spoof shape and are tested in tests/test_touch_spoofing.py.
     telemetry = {
         "mouse_movements": [
-            {"x": 180, "y": 320, "t": 1000},
-            {"x": 181, "y": 321, "t": 1025},
+            {"x": 180, "y": 320, "t": 1000, "r": 12.0, "source": "touch"},
+            {"x": 181, "y": 321, "t": 1025, "r": 12.5, "source": "touch"},
         ],
-        "clicks": [{"x": 181, "y": 321, "t": 1030}],
+        "clicks": [{"x": 181, "y": 321, "t": 1030, "source": "touch", "tap_duration_ms": 95}],
         "keystrokes": [],
         "scrolls": [],
         "browser": {
@@ -309,8 +310,8 @@ def test_synthetic_mobile_emulation_detection():
     """Verify that headless/automated browsers claiming mobile viewport with maxTouchPoints=0 are flagged."""
     telemetry = {
         "mouse_movements": [
-            {"x": 100, "y": 200, "t": 1000},
-            {"x": 150, "y": 200, "t": 1100},
+            {"x": 100, "y": 200, "t": 1000, "source": "touch"},
+            {"x": 150, "y": 200, "t": 1100, "source": "touch"},
         ],
         "clicks": [{"x": 150, "y": 200, "t": 1110}],
         "keystrokes": [],

@@ -246,6 +246,110 @@ def _is_valid_ip(ip_str: str) -> bool:
         return False
 
 
+CANONICAL_PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip")
+DJANGO_META_PROXY_HEADERS = {
+    "HTTP_X_FORWARDED_FOR": "x-forwarded-for",
+    "HTTP_FORWARDED": "forwarded",
+    "HTTP_X_REAL_IP": "x-real-ip",
+    "HTTP_CF_CONNECTING_IP": "cf-connecting-ip",
+}
+VALID_PROXY_HEADERS = CANONICAL_PROXY_HEADERS
+DEFAULT_PROXY_HEADER = "x-forwarded-for"
+_unknown_proxy_header_warned = False
+_cf_connecting_ip_warned = False
+
+
+def get_proxy_header_setting() -> tuple[str, bool]:
+    """
+    Returns (selected_header, is_valid).
+    Valid values: 'x-forwarded-for', 'forwarded', 'x-real-ip', 'cf-connecting-ip'.
+    Defaults to 'x-forwarded-for'. Logs a warning once per process on unknown value.
+    """
+    global _unknown_proxy_header_warned
+    raw = os.environ.get("SYNAPSE_PROXY_HEADER")
+    if not raw:
+        return DEFAULT_PROXY_HEADER, True
+    cleaned = raw.strip().lower()
+    if cleaned in VALID_PROXY_HEADERS:
+        return cleaned, True
+    if not _unknown_proxy_header_warned:
+        logger.warning(
+            "Unknown SYNAPSE_PROXY_HEADER value '%s'; falling back to '%s'",
+            raw,
+            DEFAULT_PROXY_HEADER,
+        )
+        _unknown_proxy_header_warned = True
+    return DEFAULT_PROXY_HEADER, False
+
+
+def parse_forwarded_header(fwd_str: str) -> list[str]:
+    """
+    Parse RFC 7239 Forwarded header into a list of valid IP strings.
+    Strips quotes, brackets around IPv6, port numbers, and skips 'unknown' or obfuscated _ids.
+    """
+    if not fwd_str:
+        return []
+    ips: list[str] = []
+    elements = [elem.strip() for elem in fwd_str.split(",") if elem.strip()]
+    for elem in elements:
+        for part in elem.split(";"):
+            part = part.strip()
+            if part.lower().startswith("for="):
+                val = part[4:].strip().strip('"').strip("'").strip()
+                if not val or val.lower() == "unknown" or val.startswith("_"):
+                    continue
+                if val.startswith("["):
+                    idx = val.find("]")
+                    candidate = val[1:idx] if idx != -1 else val.lstrip("[").rstrip("]")
+                elif val.count(":") == 1:
+                    candidate = val.partition(":")[0]
+                else:
+                    candidate = val
+                candidate = candidate.strip()
+                if _is_valid_ip(candidate):
+                    ips.append(candidate)
+    return ips
+
+
+def _extract_proxy_headers(headers: Any) -> dict[str, str]:
+    header_dict: dict[str, str] = {}
+
+    if isinstance(headers, dict):
+        # 1. Plain dicts: match ONLY exact lowercase canonical names
+        for canonical in CANONICAL_PROXY_HEADERS:
+            if canonical in headers and headers[canonical] is not None:
+                header_dict[canonical] = str(headers[canonical])
+
+        # 2. Django META dicts: match ONLY exact uppercase HTTP_* keys
+        for meta_key, canonical in DJANGO_META_PROXY_HEADERS.items():
+            if meta_key in headers and headers[meta_key] is not None:
+                if canonical not in header_dict:
+                    header_dict[canonical] = str(headers[meta_key])
+
+    elif isinstance(headers, (list, tuple)):
+        # ASGI header lists: match ONLY exact lowercase canonical names; no underscore or http- variants
+        for item in headers:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                k, v = item
+                k_str = k.decode("latin1", errors="ignore") if isinstance(k, bytes) else str(k)
+                if k_str in CANONICAL_PROXY_HEADERS:
+                    v_str = v.decode("latin1", errors="ignore") if isinstance(v, bytes) else str(v)
+                    if k_str in header_dict:
+                        header_dict[k_str] = f"{header_dict[k_str]}, {v_str}"
+                    else:
+                        header_dict[k_str] = v_str
+
+    elif hasattr(headers, "get"):
+        # Header mappings (Starlette / Flask / Sanic / Litestar)
+        # Match ONLY the exact lowercase canonical names
+        for canonical in CANONICAL_PROXY_HEADERS:
+            val = headers.get(canonical)
+            if val is not None:
+                header_dict[canonical] = str(val)
+
+    return header_dict
+
+
 def resolve_client_ip(
     client_host: str,
     headers: Any,
@@ -253,9 +357,10 @@ def resolve_client_ip(
 ) -> str:
     """
     Safely resolve the originating client IP address behind reverse proxies (Nginx, Cloudflare, AWS ALB).
-    Only trusts forwarding headers (CF-Connecting-IP, X-Real-IP, X-Forwarded-For) if client_host is
-    explicitly in the trusted proxy set or CIDR blocks. Prevents IP spoofing while protecting legitimate visitors.
+    Strictly honors SYNAPSE_PROXY_HEADER (default: x-forwarded-for). Only trusts forwarding headers if
+    client_host is in trusted_proxies.
     """
+    global _cf_connecting_ip_warned
     if trusted_proxies is None:
         trusted_proxies = get_trusted_proxies()
 
@@ -264,46 +369,52 @@ def resolve_client_ip(
     if not _is_ip_in_trusted(client_ip, trusted_proxies):
         return client_ip
 
-    header_dict: dict[str, str] = {}
-    if isinstance(headers, dict):
-        header_dict = {k.lower().replace("_", "-"): str(v) for k, v in headers.items()}
-    elif isinstance(headers, (list, tuple)):
-        # ASGI headers format: list of (bytes, bytes)
-        for item in headers:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                k, v = item
-                k_str = k.decode("latin1", errors="ignore").lower().replace("_", "-") if isinstance(k, bytes) else str(k).lower()
-                v_str = v.decode("latin1", errors="ignore") if isinstance(v, bytes) else str(v)
-                header_dict[k_str] = v_str
-    elif hasattr(headers, "get"):
-        # Mapping-like (Starlette / Flask / Django request.headers)
-        for key in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]:
-            val = headers.get(key) or headers.get(key.upper()) or headers.get(f"HTTP_{key.upper().replace('-', '_')}")
-            if val:
-                header_dict[key] = str(val)
+    header_dict = _extract_proxy_headers(headers)
+    proxy_header, _ = get_proxy_header_setting()
 
-    # 1. Cloudflare True Client IP (validated for IP format)
-    cf_ip = header_dict.get("cf-connecting-ip")
-    if cf_ip and _is_valid_ip(cf_ip):
-        return cf_ip.strip()
+    # Warn once when a trusted request carries cf-connecting-ip but proxy header is not cf-connecting-ip
+    if "cf-connecting-ip" in header_dict and proxy_header != "cf-connecting-ip":
+        if not _cf_connecting_ip_warned:
+            logger.warning(
+                "behind Cloudflare? set SYNAPSE_PROXY_HEADER=cf-connecting-ip, otherwise all visitors look like Cloudflare edge IPs"
+            )
+            _cf_connecting_ip_warned = True
 
-    # 2. Standard single reverse proxy header (validated for IP format)
-    real_ip = header_dict.get("x-real-ip")
-    if real_ip and _is_valid_ip(real_ip):
-        return real_ip.strip()
+    if proxy_header == "cf-connecting-ip":
+        cf_ip = header_dict.get("cf-connecting-ip")
+        if cf_ip and _is_valid_ip(cf_ip.strip()):
+            return cf_ip.strip()
+        return client_ip
 
-    # 3. Traversed X-Forwarded-For chain: client, proxy1, proxy2
-    forwarded = header_dict.get("x-forwarded-for") or header_dict.get("http-x-forwarded-for")
-    if forwarded:
-        ips = [ip.strip() for ip in forwarded.split(",") if ip.strip()]
+    elif proxy_header == "x-real-ip":
+        real_ip = header_dict.get("x-real-ip")
+        if real_ip and _is_valid_ip(real_ip.strip()):
+            return real_ip.strip()
+        return client_ip
+
+    elif proxy_header == "forwarded":
+        fwd_val = header_dict.get("forwarded")
+        if not fwd_val:
+            return client_ip
+        ips = parse_forwarded_header(fwd_val)
         for ip in reversed(ips):
-            if _is_valid_ip(ip) and not _is_ip_in_trusted(ip, trusted_proxies):
+            if not _is_ip_in_trusted(ip, trusted_proxies):
                 return ip
-        for ip in reversed(ips):
-            if _is_valid_ip(ip):
-                return ip
+        if ips:
+            return ips[0]
+        return client_ip
 
-    return client_ip
+    else:  # "x-forwarded-for" (default)
+        xff_val = header_dict.get("x-forwarded-for")
+        if not xff_val:
+            return client_ip
+        ips = [ip.strip() for ip in xff_val.split(",") if _is_valid_ip(ip.strip())]
+        for ip in reversed(ips):
+            if not _is_ip_in_trusted(ip, trusted_proxies):
+                return ip
+        if ips:
+            return ips[0]
+        return client_ip
 
 
 def anonymize_ip(ip_str: str) -> str:
@@ -519,7 +630,23 @@ def evaluate_synapse_request_sync(
     # 3. Token cryptographic verification & replay protection
     is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=client_ip, user_agent=user_agent)
     if not is_valid:
-        if "Replay" in reason or "Yeniden Oynatma" in reason:
+        if reason == "NONCE_STORE_UNAVAILABLE":
+            return SynapseDecision(
+                allowed=False,
+                status_code=503,
+                error_message="[Synapse Shield] Nonce storage temporarily unavailable.",
+                classification="Unknown",
+                bot_score=0.0,
+                reasons=["NONCE_STORE_UNAVAILABLE"],
+                action="error",
+                headers={
+                    "Retry-After": "1",
+                    "X-Synapse-Decision": "error",
+                },
+            )
+
+        is_replay = reason == "REPLAY_DETECTED" or "Replay" in reason or "Yeniden Oynatma" in reason
+        if is_replay:
             if METRICS_ENABLED and synapse_replays_detected_total is not None:
                 synapse_replays_detected_total.inc()
 
@@ -527,7 +654,7 @@ def evaluate_synapse_request_sync(
         # 4-strike ban counter. They do NOT give the device (IP+UA) the 60 s +50 penalty: an SDK network retry or
         # a double submit resends the same token, and the next clean request of that real user must not be
         # penalized. The per-device penalty comes only from a behavioural verdict (step 7). Same as main.py.
-        if reason != "TOKEN_EXPIRED":
+        if reason not in ("TOKEN_EXPIRED", "NONCE_STORE_UNAVAILABLE"):
             storage.record_bot_strike(client_ip)
 
         if is_shadow:

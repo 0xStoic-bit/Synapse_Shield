@@ -35,11 +35,14 @@ const handleLogin = async () => {
 
   const response = await fetch('/api/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Synapse-Token': payload.token, // canonical token header
+    },
     body: JSON.stringify({
       username: username.value,
       password: password.value,
-      synapse_token: payload.token,
+      // token: payload.token, // or in JSON body as 'token' (or 'synapse_token' compatibility alias)
     }),
   });
 
@@ -59,9 +62,9 @@ const handleLogin = async () => {
 </template>
 ```
 
-### Using the Form Shield Component (`SynapseProtect`)
+### Telemetry Shield Component (`SynapseProtect`)
 
-For traditional or standard HTML form submissions, simply drop `<SynapseProtect />` inside your form:
+`<SynapseProtect />` mounts passive telemetry listeners inside your Vue template. Note that backend adapters require JSON bodies or `X-Synapse-Token` headers (traditional non-JS form POSTs are not gated). To submit protected form data, use `submitProtected()` or fetch with `X-Synapse-Token`:
 
 ```vue
 <script setup lang="ts">
@@ -69,11 +72,10 @@ import { SynapseProtect } from 'synapse-shield-vue';
 </script>
 
 <template>
-  <form action="/api/submit" method="POST">
+  <div>
     <SynapseProtect />
-    <input type="text" name="comment" />
-    <button type="submit">Submit</button>
-  </form>
+    <!-- Component mounts biometric telemetry listeners into this view -->
+  </div>
 </template>
 ```
 
@@ -86,7 +88,7 @@ const { submitProtected } = useSynapseShield();
 
 const res = await submitProtected('/api/login', (p) => ({
   username: username.value,
-  synapse_token: p.token,
+  token: p.token,         // canonical body token (or via X-Synapse-Token header; 'synapse_token' alias accepted)
   pow_salt: p.pow_salt,   // set only on the retry
   pow_nonce: p.pow_nonce, // read by the server middleware from the top level of the JSON body
 }));
@@ -112,7 +114,7 @@ const { getProtectedPayload } = useSynapseShield();
 
 ---
 
-## Features (v0.11.0)
+## Features (v0.12.0)
 
 - **Universal Keystroke Zero-PII Shield (v0.10.4):** Automatic client-side masking of all single-character inputs (`rawKey.length === 1 -> "masked"`) and sensitive fields, local digraph frequency computation (`is_freq_digraph`), transmitting zero raw text or PII across the wire (GDPR & KVKK compliant).
 - **SPA Token Lifecycle & Coalescing Mutex (v0.10.3):** Single-use challenge token lifecycle invalidation to eliminate 403 Replay Attack loops in Vue 3 and Nuxt applications.

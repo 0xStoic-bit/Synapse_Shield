@@ -26,7 +26,7 @@ import pytest
 
 from synapse_shield import core, metrics, tokens
 from synapse_shield import storage as storage_mod
-from synapse_shield.storage import RedisStorageBackend, SQLiteStorageBackend
+from synapse_shield.storage import NonceResult, RedisStorageBackend, SQLiteStorageBackend
 
 NOW_S = 1_800_000_000.0
 NOW_MS = int(NOW_S * 1000)
@@ -483,12 +483,13 @@ def test_nothing_is_counted_when_metrics_are_disabled(prom, monkeypatch):
 
 
 def test_nonce_expiry_is_in_the_future_so_replays_stay_blocked(sq, frozen):
-    assert sq.consume_nonce("n-1") is True
+    # A5: consume_nonce returns NonceResult enum instead of bool; keep anti-replay check
+    assert sq.consume_nonce("n-1") == NonceResult.FRESH
     with sqlite3.connect(sq.db_path) as conn:
         assert conn.execute("SELECT expires_at FROM used_nonces WHERE nonce='n-1'").fetchone()[0] == int(NOW_S) + 120
     sq._last_nonce_cleanup = 0.0
-    assert sq.consume_nonce("n-1") is False, "cleanup must not delete a live nonce (replay window)"
-    assert sq.consume_nonce("n-2", ttl_sec=7) is True
+    assert sq.consume_nonce("n-1") == NonceResult.REPLAY, "cleanup must not delete a live nonce (replay window)"
+    assert sq.consume_nonce("n-2", ttl_sec=7) == NonceResult.FRESH
     with sqlite3.connect(sq.db_path) as conn:
         assert conn.execute("SELECT expires_at FROM used_nonces WHERE nonce='n-2'").fetchone()[0] == int(NOW_S) + 7
 
@@ -787,7 +788,8 @@ def test_redis_sliding_windows_use_real_expiry_and_scores(rb, frozen):
 def test_redis_defaults_match_sqlite(rb, frozen):
     assert [rb.record_bot_strike("d-ip") for _ in range(4)] == [False, False, False, True]
     assert 55 <= rb.client.ttl("synapse:ban:d-ip") <= 60, "default ban is 60 s"
-    assert rb.consume_nonce("n-d") is True
+    # A5: consume_nonce returns NonceResult enum instead of bool
+    assert rb.consume_nonce("n-d") == NonceResult.FRESH
     assert 115 <= rb.client.ttl("synapse:nonce:n-d") <= 120, "default nonce TTL is 120 s"
     rb.record_bot_strike("w-ip", threshold=99)
     frozen["t"] = NOW_S + 60.5

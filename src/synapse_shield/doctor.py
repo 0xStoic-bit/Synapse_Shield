@@ -58,7 +58,7 @@ def rust_core_version_status() -> dict[str, Any] | None:
 
 def check_rust_simd_core() -> dict[str, Any]:
     try:
-        from synapse_shield import synapse_core_rs
+        from synapse_shield import _native, synapse_core_rs
 
         if synapse_core_rs and synapse_core_rs.is_rust_core_active():
             status = rust_core_version_status()
@@ -80,7 +80,7 @@ def check_rust_simd_core() -> dict[str, Any]:
                 "warning": False,
                 "message": f"PyO3 AVX2/NEON SIMD extension is active & accelerated{loaded_from}",
             }
-    except Exception:
+    except _native.NATIVE_ERRORS:
         pass
     return {
         "name": "Native Rust SIMD Core",
@@ -200,16 +200,23 @@ def check_storage_wal() -> dict[str, Any]:
 
 
 def check_network_proxy() -> dict[str, Any]:
-    from synapse_shield.core import get_trusted_proxies, resolve_client_ip
+    from synapse_shield.core import get_proxy_header_setting, get_trusted_proxies, resolve_client_ip
 
     trusted = get_trusted_proxies()
+    proxy_header, is_valid = get_proxy_header_setting()
+    raw_env = os.environ.get("SYNAPSE_PROXY_HEADER")
     spoofed = resolve_client_ip("203.0.113.1", {"x-forwarded-for": "8.8.8.8"}, trusted_proxies=trusted)
     spoof_prevented = spoofed == "203.0.113.1"
+    warning = not is_valid
+    if not is_valid:
+        msg = f"SYNAPSE_PROXY_HEADER='{raw_env}' is invalid (falling back to '{proxy_header}'). Trusted proxies: {len(trusted)} configured"
+    else:
+        msg = f"SYNAPSE_PROXY_HEADER='{proxy_header}', Trusted proxies: {len(trusted)} configured, IP spoofing defense verified"
     return {
         "name": "Reverse Proxy & IP Shield",
         "passed": spoof_prevented,
-        "warning": False,
-        "message": f"Trusted proxies: {len(trusted)} configured, IP spoofing defense verified",
+        "warning": warning,
+        "message": msg,
     }
 
 

@@ -545,25 +545,27 @@ ATTACKER = "6.6.6.6"
         ("192.0.2.11", {"192.0.2.10"}, {"x-real-ip": ATTACKER}, "192.0.2.11"),  # exact entry, other IP (#33)
         ("11.0.0.1", {"10.1.2.3/8"}, {"x-real-ip": ATTACKER}, "11.0.0.1"),
         # --- Trusted peers --------------------------------------------------------------------
-        ("127.0.0.1", {"127.0.0.1"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),
-        ("::1", {"::1"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),
-        ("127.0.0.1", {"localhost"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),
-        ("192.0.2.10", {"192.0.2.10"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),  # exact entry (#33)
-        ("10.9.9.9", {"10.1.2.3/8"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),  # CIDR with host bits (#29)
-        (None, {"127.0.0.1"}, {"x-real-ip": "1.2.3.4"}, "1.2.3.4"),  # missing peer = local (#42)
-        # --- Header priority: CF-Connecting-IP > X-Real-IP > X-Forwarded-For -------------------
-        ("10.0.0.1", {"10.0.0.0/8"}, {"cf-connecting-ip": "1.1.1.1", "x-real-ip": "2.2.2.2", "x-forwarded-for": "3.3.3.3"}, "1.1.1.1"),
-        ("10.0.0.1", {"10.0.0.0/8"}, {"x-real-ip": "2.2.2.2", "x-forwarded-for": "3.3.3.3"}, "2.2.2.2"),
-        ("10.0.0.1", {"10.0.0.0/8"}, {"cf-connecting-ip": "not-an-ip", "x-real-ip": "2.2.2.2"}, "2.2.2.2"),
+        # v0.12.0: default SYNAPSE_PROXY_HEADER is x-forwarded-for; keeps trusted peer CIDR assertions
+        ("127.0.0.1", {"127.0.0.1"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),
+        ("::1", {"::1"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),
+        ("127.0.0.1", {"localhost"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),
+        ("192.0.2.10", {"192.0.2.10"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),  # exact entry (#33)
+        ("10.9.9.9", {"10.1.2.3/8"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),  # CIDR with host bits (#29)
+        (None, {"127.0.0.1"}, {"x-forwarded-for": "1.2.3.4"}, "1.2.3.4"),  # missing peer = local (#42)
+        # --- Strict header isolation: default mode only reads x-forwarded-for -------------------
+        # v0.12.0: default mode ignores cf-connecting-ip and x-real-ip, reading only x-forwarded-for
+        ("10.0.0.1", {"10.0.0.0/8"}, {"cf-connecting-ip": "1.1.1.1", "x-real-ip": "2.2.2.2", "x-forwarded-for": "3.3.3.3"}, "3.3.3.3"),
+        ("10.0.0.1", {"10.0.0.0/8"}, {"x-real-ip": "2.2.2.2", "x-forwarded-for": "3.3.3.3"}, "3.3.3.3"),
+        ("10.0.0.1", {"10.0.0.0/8"}, {"cf-connecting-ip": "not-an-ip", "x-real-ip": "2.2.2.2"}, "10.0.0.1"),
         # --- Header spellings -----------------------------------------------------------------
-        ("10.0.0.1", {"10.0.0.0/8"}, {"X_Forwarded_For": "3.3.3.3"}, "3.3.3.3"),  # WSGI-style key (#47)
+        ("10.0.0.1", {"10.0.0.0/8"}, {"X_Forwarded_For": "3.3.3.3"}, "10.0.0.1"),  # v0.12.0 anti-spoof: non-canonical underscore dict key ignored
         ("10.0.0.1", {"10.0.0.0/8"}, {"HTTP_X_FORWARDED_FOR": "3.3.3.3"}, "3.3.3.3"),  # Django META in dict
-        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"cf-connecting-ip": "1.1.1.1"}), "1.1.1.1"),
-        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"X-REAL-IP": "2.2.2.2"}), "2.2.2.2"),
-        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"HTTP_X_FORWARDED_FOR": "3.3.3.3"}), "3.3.3.3"),
+        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"x-forwarded-for": "3.3.3.3"}), "3.3.3.3"),  # v0.12.0: default mode reads exact canonical lowercase in mapping
+        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"X-FORWARDED-FOR": "3.3.3.3 vampires"}), "10.0.0.1"),  # v0.12.0 anti-spoof: mapping matches exact lowercase only
+        ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"HTTP_X_FORWARDED_FOR": "3.3.3.3"}), "10.0.0.1"),  # v0.12.0 anti-spoof: HTTP_* ignored on mappings
         ("10.0.0.1", {"10.0.0.0/8"}, _MappingHeaders({"x-real-ip": "", "x-forwarded-for": "3.3.3.3"}), "3.3.3.3"),
-        ("10.0.0.1", {"10.0.0.0/8"}, [(b"cf-connecting-ip", b"1.1.1.1")], "1.1.1.1"),
-        ("10.0.0.1", {"10.0.0.0/8"}, [("X-Real-IP", "2.2.2.2")], "2.2.2.2"),
+        ("10.0.0.1", {"10.0.0.0/8"}, [(b"x-forwarded-for", b"3.3.3.3")], "3.3.3.3"),  # v0.12.0: exact canonical lowercase in ASGI bytes tuple
+        ("10.0.0.1", {"10.0.0.0/8"}, [("X-Forwarded-For", "3.3.3.3")], "10.0.0.1"),  # v0.12.0 anti-spoof: exact lowercase canonical match only in ASGI
         ("10.0.0.1", {"10.0.0.0/8"}, object(), "10.0.0.1"),  # unknown header container
     ],
 )
@@ -577,10 +579,12 @@ def test_resolve_client_ip_proxy_rules():
     assert core.resolve_client_ip("8.8.8.8", {"x-forwarded-for": "1.1.1.1"}, trusted) == "8.8.8.8"
     # Trusted peer: right-most untrusted XFF hop wins.
     assert core.resolve_client_ip("10.1.1.1", {"x-forwarded-for": "1.1.1.1, 2.2.2.2, 10.9.9.9"}, trusted) == "2.2.2.2"
-    # All hops trusted -> right-most valid hop.
+    # All hops trusted -> leftmost valid hop.
+    # v0.12.0: all hops trusted returns leftmost valid IP
     assert core.resolve_client_ip("10.1.1.1", {"x-forwarded-for": "10.2.2.2, junk"}, trusted) == "10.2.2.2"
     # ASGI raw header list form and loopback via "localhost".
-    hdrs = [(b"x-real-ip", b"5.5.5.5"), ("bad",)]
+    # v0.12.0: default mode reads x-forwarded-for for ASGI header tuple tests
+    hdrs = [(b"x-forwarded-for", b"5.5.5.5"), ("bad",)]
     assert core.resolve_client_ip("127.0.0.1", hdrs, trusted) == "5.5.5.5"
     # Hostname-style trusted entry; invalid IPs never trusted by CIDR.
     assert core._is_ip_in_trusted("proxy.internal", trusted)

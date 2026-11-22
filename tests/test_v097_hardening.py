@@ -26,7 +26,7 @@ from synapse_shield.tokens import generate_challenge
 
 
 def test_version_and_type_stubs():
-    assert __version__ == "0.11.0"
+    assert __version__ == "0.12.0"
     pkg_dir = Path(__file__).resolve().parent.parent / "src" / "synapse_shield"
     assert (pkg_dir / "py.typed").exists(), "py.typed file is missing"
     assert (pkg_dir / "synapse_core_rs.pyi").exists(), "synapse_core_rs.pyi type stub is missing"
@@ -39,12 +39,22 @@ def test_resolve_client_ip():
     assert resolve_client_ip("203.0.113.5", headers, trusted_proxies={"127.0.0.1"}) == "203.0.113.5"
 
     # 2. Trusted proxy with CF-Connecting-IP
-    cf_headers = {"cf-connecting-ip": "198.51.100.42", "x-forwarded-for": "10.0.0.1"}
-    assert resolve_client_ip("127.0.0.1", cf_headers, trusted_proxies={"127.0.0.1"}) == "198.51.100.42"
+    # v0.12.0: strict header isolation: cf-connecting-ip requires SYNAPSE_PROXY_HEADER=cf-connecting-ip
+    os.environ["SYNAPSE_PROXY_HEADER"] = "cf-connecting-ip"
+    try:
+        cf_headers = {"cf-connecting-ip": "198.51.100.42", "x-forwarded-for": "10.0.0.1"}
+        assert resolve_client_ip("127.0.0.1", cf_headers, trusted_proxies={"127.0.0.1"}) == "198.51.100.42"
+    finally:
+        os.environ.pop("SYNAPSE_PROXY_HEADER", None)
 
     # 3. Trusted proxy with X-Real-IP
-    real_headers = {"x-real-ip": "198.51.100.88"}
-    assert resolve_client_ip("127.0.0.1", real_headers, trusted_proxies={"127.0.0.1"}) == "198.51.100.88"
+    # v0.12.0: strict header isolation: x-real-ip requires SYNAPSE_PROXY_HEADER=x-real-ip
+    os.environ["SYNAPSE_PROXY_HEADER"] = "x-real-ip"
+    try:
+        real_headers = {"x-real-ip": "198.51.100.88"}
+        assert resolve_client_ip("127.0.0.1", real_headers, trusted_proxies={"127.0.0.1"}) == "198.51.100.88"
+    finally:
+        os.environ.pop("SYNAPSE_PROXY_HEADER", None)
 
     # 4. Traversed X-Forwarded-For chain with trusted proxies
     # Client: 198.51.100.99 -> Proxy1: 10.0.0.2 -> Proxy2: 127.0.0.1

@@ -170,6 +170,46 @@ describe("Vanilla submit() PoW retry", () => {
     expect(result.status).toBe("challenge_required");
     expect(submits).toHaveLength(1);
   }, 60000);
+
+  it("solves and retries once when 429 challenge fields are nested under detail (defence in depth)", async () => {
+    vi.useRealTimers();
+    sdk.reset();
+    sdk.currentChallenge = null;
+    sdk.challengeCreatedAt = 0;
+
+    const detailChallenge = {
+      status_code: 429,
+      detail: {
+        status: "challenge_required",
+        action: "challenge",
+        pow_difficulty: 2,
+        pow_salt: SIGNED_SALT,
+      },
+    };
+    const answers = [
+      { status: 429, body: detailChallenge },
+      { status: 200, body: { status: "allowed" } },
+    ];
+    let calls = 0;
+    const submittedBodies = [];
+    const fetchMock = vi.fn(async (url, init) => {
+      if (String(url).startsWith("/api/challenge")) return jsonResponse({ challenge: `n${++calls}.${Date.now()}.bind.sig` });
+      submittedBodies.push(JSON.parse(init.body));
+      const next = answers.shift();
+      return jsonResponse(next.body);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    window.fetch = fetchMock;
+
+    await sdk.refreshChallenge();
+    typeSession(5, 50, Date.now());
+    const res = await sdk.submit("/api/login");
+    expect(res.status).toBe("allowed");
+    expect(submittedBodies).toHaveLength(2);
+    expect(submittedBodies[0].pow_nonce).toBeUndefined();
+    expect(submittedBodies[1].pow_salt).toBe(SIGNED_SALT);
+    expect(submittedBodies[1].pow_nonce).toBeDefined();
+  }, 20000);
 });
 
 // End-to-end: the Python server code verifies the real retry token (and PoW) the vanilla SDK builds after a

@@ -18,6 +18,12 @@ pub fn evaluate_curvature_naturalness(x: &[f64], y: &[f64], t: &[f64]) -> Curvat
     if n < 4 {
         return CurvatureMetrics::default();
     }
+    if !x[..n].iter().all(|v| v.is_finite())
+        || !y[..n].iter().all(|v| v.is_finite())
+        || !t[..n].iter().all(|v| v.is_finite())
+    {
+        return CurvatureMetrics::default();
+    }
 
     // 1. Calculate 1st derivatives (velocities)
     let mut vx = Vec::with_capacity(n - 1);

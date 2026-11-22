@@ -61,7 +61,7 @@ def shield_protect_flask(
                     return jsonify({"error": "[Synapse Shield] Invalid JSON payload."}), 400
 
             if not token:
-                token = body_json.get("token")
+                token = body_json.get("token") or body_json.get("synapse_token")
             if not pow_nonce:
                 pow_nonce = body_json.get("pow_nonce")
             if not pow_salt:
@@ -159,7 +159,7 @@ class SynapseFlaskMiddleware:
                 return jsonify({"error": "[Synapse Shield] Invalid JSON payload."}), 400
 
         if not token:
-            token = body_json.get("token")
+            token = body_json.get("token") or body_json.get("synapse_token")
         if not pow_nonce:
             pow_nonce = body_json.get("pow_nonce")
         if not pow_salt:

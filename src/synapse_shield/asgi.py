@@ -145,7 +145,7 @@ class SynapseShieldASGIMiddleware:
 
         # Fallback to JSON body if not present in headers
         if not token:
-            token = body_json.get("token")
+            token = body_json.get("token") or body_json.get("synapse_token")
         if not pow_nonce:
             pow_nonce = body_json.get("pow_nonce")
         if not pow_salt:
