@@ -45,10 +45,11 @@ from synapse_shield import metrics as prom
 from synapse_shield.privacy import sanitize_keystrokes
 from synapse_shield.storage import client_strike_key, get_storage
 from synapse_shield.tokens import (
+    NONCE_STORE_UNAVAILABLE,
+    _verify_and_consume_pow_result,
     generate_challenge,
     generate_pow_salt,
     verify_and_consume_token,
-    verify_and_consume_pow,
 )
 
 logger = logging.getLogger("synapse_shield.main")
@@ -546,14 +547,14 @@ def _log_admin_auth_failure(reason: str, path: str, client_ip: str) -> None:
     logger.log(level, "Admin auth rejected on %s from %s: %s", path, anonymize_ip(client_ip), reason)
 
 
-def verify_admin(request: Request):
-    """Admin endpoint'leri için yetkilendirme doğrulaması."""
+def _dev_mode_loopback_bypass(conn: Request | WebSocket) -> bool:
+    """Return True only when DEV_MODE=1, raw socket peer is loopback, and no forwarding header is present."""
     import ipaddress
 
-    dev_mode = os.environ.get("SYNAPSE_DEV_MODE", "0") == "1"
-    raw_host = request.client.host if request.client else None
+    if os.environ.get("SYNAPSE_DEV_MODE", "0") != "1":
+        return False
 
-    # Check if raw socket peer is loopback
+    raw_host = conn.client.host if conn.client else None
     is_raw_loopback = False
     if raw_host:
         if raw_host in ("localhost", "testclient"):
@@ -563,21 +564,26 @@ def verify_admin(request: Request):
                 is_raw_loopback = ipaddress.ip_address(raw_host).is_loopback
             except ValueError:
                 is_raw_loopback = False
+    if not is_raw_loopback:
+        return False
 
-    # Check if request carries any forwarding header
-    has_forwarding = False
     forwarding_names = {"x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip"}
-    if hasattr(request, "headers"):
-        for k in request.headers.keys():
+    if hasattr(conn, "headers"):
+        for k in conn.headers.keys():
             k_clean = k.lower().replace("_", "-")
             if k_clean.startswith("http-"):
                 k_clean = k_clean[5:]
             if k_clean in forwarding_names:
-                has_forwarding = True
-                break
+                return False
 
+    return True
+
+
+def verify_admin(request: Request):
+    """Admin endpoint'leri için yetkilendirme doğrulaması."""
     # Sadece yerel geliştirme modunda temiz localhost raw socket'e şifresiz izin ver.
-    if dev_mode and is_raw_loopback and not has_forwarding:
+    if _dev_mode_loopback_bypass(request):
+        raw_host = request.client.host if request.client else None
         print(f"WARNING: DEV_MODE is active. Bypassing auth for local IP: {raw_host}")
         return True
 
@@ -673,6 +679,22 @@ async def get_challenge(request: Request):
     return generate_challenge(client_ip=ip, user_agent=ua)
 
 
+def _nonce_store_unavailable_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "1"},
+        content={
+            "status": "error",
+            "decision": "error",
+            "code": "NONCE_STORE_UNAVAILABLE",
+            "error": "Nonce storage temporarily unavailable, please retry.",
+            "bot_score": 0.0,
+            "classification": "Unknown",
+            "threat_type": "STORE_UNAVAILABLE",
+        },
+    )
+
+
 @app.post("/api/score")
 async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
     raw_body = await request.body()
@@ -718,19 +740,22 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
                 },
             )
         if reason == "NONCE_STORE_UNAVAILABLE":
-            return JSONResponse(
-                status_code=503,
-                headers={"Retry-After": "1"},
-                content={
-                    "status": "error",
-                    "decision": "error",
-                    "code": "NONCE_STORE_UNAVAILABLE",
-                    "error": "Nonce storage temporarily unavailable, please retry.",
-                    "bot_score": 0.0,
-                    "classification": "Unknown",
-                    "threat_type": "STORE_UNAVAILABLE",
-                },
-            )
+            try:
+                max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
+                recent_count = await asyncio.to_thread(get_storage().record_and_get_request_count, ip, 10)
+                if recent_count > max_10s_limit:
+                    await asyncio.to_thread(
+                        ban_ip, ip, 15, "Extreme request frequency (DoS/Brute-force protection)"
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail="IP address banned due to extreme request frequency.",
+                    )
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.warning("Failed to record 503 request count (%s)", e)
+            return _nonce_store_unavailable_response()
         # Replay / sahte / bozuk / relay token: yalnızca IP düzeyindeki 4-vuruş ban sayacına yazılır.
         # Cihaz (IP+UA) +50 cezası VERİLMEZ: SDK ağ-hatası retry'ı veya çift tıklama aynı token'ı yeniden
         # gönderir; o istek reddedilir (replay) ama gerçek kullanıcının sonraki temiz isteği cezasız kalır.
@@ -820,7 +845,11 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
     if (35.0 <= bot_score < 55.0) and not hard_bot_violation and not ip_shape_invariance:
         is_pow_valid = False
         if pow_nonce and pow_salt:
-            is_pow_valid = verify_and_consume_pow(pow_salt, str(pow_nonce), client_ip=ip)
+            is_pow_valid, pow_reason = _verify_and_consume_pow_result(
+                pow_salt, str(pow_nonce), client_ip=ip
+            )
+            if pow_reason == NONCE_STORE_UNAVAILABLE:
+                return _nonce_store_unavailable_response()
 
         if is_pow_valid:
             bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))
@@ -916,12 +945,9 @@ async def websocket_terminal(websocket: WebSocket, token: str | None = Query(Non
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    dev_mode = os.environ.get("SYNAPSE_DEV_MODE", "0") == "1"
-    client_ip = get_client_ip(websocket)
-    is_localhost = client_ip in ("127.0.0.1", "::1", "localhost", "testclient")
-
-    # Sadece yerel geliştirme modunda localhost'a şifresiz izin ver.
-    if not (dev_mode and is_localhost):
+    # Sadece yerel geliştirme modunda temiz localhost raw socket'e şifresiz izin ver.
+    if not _dev_mode_loopback_bypass(websocket):
+        client_ip = get_client_ip(websocket)
         admin_secret = os.environ.get("SYNAPSE_ADMIN_SECRET")
         if not _admin_secret_matches(token, admin_secret):
             _log_admin_auth_failure(

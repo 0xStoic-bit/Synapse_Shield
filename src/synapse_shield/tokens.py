@@ -429,24 +429,43 @@ def verify_pow_salt(signed_salt: str, client_ip: str | None = None) -> bool:
     return not (elapsed_sec > 60.0 or elapsed_sec < -5.0)
 
 
-def verify_and_consume_pow(salt: str, nonce: str, client_ip: str | None = None, difficulty: int | None = None) -> bool:
-    """
-    PoW (Proof of Work) çözümünün geçerliliğini kontrol eder ve salt:nonce ikilisini
-    tek kullanımlık olarak depolama katmanında tüketir (Replay koruması).
+def _verify_and_consume_pow_result(
+    salt: str,
+    nonce: str,
+    client_ip: str | None = None,
+    difficulty: int | None = None,
+) -> tuple[bool, str]:
+    """Verify a PoW solution and consume its salt:nonce pair, preserving outage status.
+
+    Returns ``(True, "")`` when valid and freshly consumed, ``(False, NONCE_STORE_UNAVAILABLE)``
+    when the nonce store is unavailable, and ``(False, reason)`` for invalid or replayed PoW.
     """
     if not salt or not nonce:
-        return False
+        return False, "POW_MISSING_PARAMS"
 
     if not verify_pow_salt(salt, client_ip=client_ip):
-        return False
+        return False, "POW_INVALID_SALT"
 
     required_diff = difficulty if difficulty is not None else extract_pow_difficulty(salt)
     target_prefix = "0" * max(1, required_diff)
 
     hash_res = hashlib.sha256((salt + str(nonce)).encode()).hexdigest()
     if not hash_res.startswith(target_prefix):
-        return False
+        return False, "POW_HASH_MISMATCH"
 
     pow_key = f"pow:{salt}:{nonce}"
-    pow_res = get_storage().consume_nonce(pow_key, ttl_sec=120)
-    return normalize_nonce_result(pow_res) == NonceResult.FRESH
+    pow_res = normalize_nonce_result(get_storage().consume_nonce(pow_key, ttl_sec=120))
+    if pow_res == NonceResult.UNAVAILABLE:
+        return False, NONCE_STORE_UNAVAILABLE
+    if pow_res != NonceResult.FRESH:
+        return False, "POW_REPLAY"
+    return True, ""
+
+
+def verify_and_consume_pow(salt: str, nonce: str, client_ip: str | None = None, difficulty: int | None = None) -> bool:
+    """
+    PoW (Proof of Work) çözümünün geçerliliğini kontrol eder ve salt:nonce ikilisini
+    tek kullanımlık olarak depolama katmanında tüketir (Replay koruması).
+    """
+    is_valid, _ = _verify_and_consume_pow_result(salt, nonce, client_ip=client_ip, difficulty=difficulty)
+    return is_valid

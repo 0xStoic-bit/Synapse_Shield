@@ -22,7 +22,13 @@ from synapse_shield.engine import analyze_behavior
 from synapse_shield.fingerprint import trajectory_fingerprint
 from synapse_shield.rules import rule_codes
 from synapse_shield.storage import client_strike_key, get_storage
-from synapse_shield.tokens import SECRET_KEY, generate_pow_salt, verify_and_consume_pow, verify_and_consume_token
+from synapse_shield.tokens import (
+    NONCE_STORE_UNAVAILABLE,
+    SECRET_KEY,
+    _verify_and_consume_pow_result,
+    generate_pow_salt,
+    verify_and_consume_token,
+)
 
 try:
     from synapse_shield.metrics import (
@@ -538,6 +544,51 @@ def report_shadow_outcome(decision: SynapseDecision, completed: bool) -> bool:
     return True
 
 
+def _nonce_store_unavailable_decision() -> SynapseDecision:
+    return SynapseDecision(
+        allowed=False,
+        status_code=503,
+        error_message="[Synapse Shield] Nonce storage temporarily unavailable.",
+        classification="Unknown",
+        bot_score=0.0,
+        reasons=["NONCE_STORE_UNAVAILABLE"],
+        action="error",
+        headers={
+            "Retry-After": "1",
+            "X-Synapse-Decision": "error",
+        },
+    )
+
+
+def _dos_ban_decision(max_10s_limit: int) -> SynapseDecision:
+    return SynapseDecision(
+        allowed=False,
+        status_code=403,
+        error_message="[Synapse Shield] Extreme request frequency detected. IP temporarily banned.",
+        classification="Bot",
+        bot_score=100.0,
+        reasons=[f"Extreme request frequency (>{max_10s_limit} req/10s)"],
+        action="block",
+        headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
+    )
+
+
+def _count_and_check_dos_on_unavailable(storage: Any, client_ip: str) -> SynapseDecision | None:
+    try:
+        max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
+        recent_request_count = storage.record_and_get_request_count(client_ip, window_sec=10)
+        if recent_request_count > max_10s_limit:
+            storage.ban_ip(
+                client_ip,
+                duration_sec=900,
+                reason=f"Extreme request frequency (DoS protection: >{max_10s_limit} req/10s)",
+            )
+            return _dos_ban_decision(max_10s_limit)
+    except Exception as e:
+        logger.warning("Failed to record 503 request count (%s)", e)
+    return None
+
+
 def evaluate_synapse_request_sync(
     client_ip: str,
     user_agent: str,
@@ -631,19 +682,10 @@ def evaluate_synapse_request_sync(
     is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=client_ip, user_agent=user_agent)
     if not is_valid:
         if reason == "NONCE_STORE_UNAVAILABLE":
-            return SynapseDecision(
-                allowed=False,
-                status_code=503,
-                error_message="[Synapse Shield] Nonce storage temporarily unavailable.",
-                classification="Unknown",
-                bot_score=0.0,
-                reasons=["NONCE_STORE_UNAVAILABLE"],
-                action="error",
-                headers={
-                    "Retry-After": "1",
-                    "X-Synapse-Decision": "error",
-                },
-            )
+            dos_decision = _count_and_check_dos_on_unavailable(storage, client_ip)
+            if dos_decision is not None:
+                return dos_decision
+            return _nonce_store_unavailable_decision()
 
         is_replay = reason == "REPLAY_DETECTED" or "Replay" in reason or "Yeniden Oynatma" in reason
         if is_replay:
@@ -697,16 +739,7 @@ def evaluate_synapse_request_sync(
     max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
     if recent_request_count > max_10s_limit:
         storage.ban_ip(client_ip, duration_sec=900, reason=f"Extreme request frequency (DoS protection: >{max_10s_limit} req/10s)")
-        return SynapseDecision(
-            allowed=False,
-            status_code=403,
-            error_message="[Synapse Shield] Extreme request frequency detected. IP temporarily banned.",
-            classification="Bot",
-            bot_score=100.0,
-            reasons=[f"Extreme request frequency (>{max_10s_limit} req/10s)"],
-            action="block",
-            headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
-        )
+        return _dos_ban_decision(max_10s_limit)
 
     # 5. Biometric Kinematics & AI Inference
     # In NAT / CGNAT environments, penalizing the whole IP pushes innocent devices into 403.
@@ -772,7 +805,11 @@ def evaluate_synapse_request_sync(
     ):
         is_pow_valid = False
         if pow_nonce and pow_salt:
-            is_pow_valid = verify_and_consume_pow(pow_salt, str(pow_nonce), client_ip=client_ip)
+            is_pow_valid, pow_reason = _verify_and_consume_pow_result(
+                pow_salt, str(pow_nonce), client_ip=client_ip
+            )
+            if pow_reason == NONCE_STORE_UNAVAILABLE:
+                return _nonce_store_unavailable_decision()
 
         if is_pow_valid:
             bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))

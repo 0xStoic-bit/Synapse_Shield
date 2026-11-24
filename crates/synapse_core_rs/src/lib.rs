@@ -544,7 +544,7 @@ fn is_rust_core_active() -> bool {
 
 #[pyfunction]
 fn get_core_version() -> &'static str {
-    "0.12.0-native-rust"
+    "0.12.1-native-rust"
 }
 
 #[pyfunction]

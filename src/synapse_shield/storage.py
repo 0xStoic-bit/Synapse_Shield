@@ -430,11 +430,14 @@ class SQLiteStorageBackend(StorageBackend):
             if exp is not None and exp > now:
                 was_unavailable = True
 
-        # L1 Accelerated: Check local worker's Rust cache first (Fast Reject)
+        # L1 Accelerated: Check local worker's Rust cache first. If L1 already saw it,
+        # never trust L1 alone: confirm against SQLite so an evicted _unavailable_nonces
+        # entry or multi-worker outage cannot turn a legitimate retry into a false REPLAY.
+        l1_seen = False
         if not was_unavailable and HAS_RUST_CORE and synapse_core_rs is not None:
             try:
                 if not bool(synapse_core_rs.consume_nonce_rs(nonce)):
-                    return NonceResult.REPLAY
+                    l1_seen = True
             except NATIVE_ERRORS as e:
                 logger.warning("Rust consume_nonce_rs failed (%s), falling back to SQLite", e)
 
@@ -443,6 +446,13 @@ class SQLiteStorageBackend(StorageBackend):
         now_sec = int(now)
         try:
             with self._get_connection() as conn:
+                if l1_seen:
+                    row = conn.execute(
+                        "SELECT 1 FROM used_nonces WHERE nonce = ?",
+                        (nonce,),
+                    ).fetchone()
+                    if row is not None:
+                        return NonceResult.REPLAY
                 conn.execute(
                     "INSERT INTO used_nonces (nonce, expires_at) VALUES (?, ?)",
                     (nonce, now_sec + ttl_sec),

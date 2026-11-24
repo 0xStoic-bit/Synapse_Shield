@@ -69,6 +69,17 @@ def _parse_browser_bool(v: Any) -> bool:
     return f is not None and f != 0.0
 
 
+def _as_finite_number(v: Any) -> float | None:
+    """Coerce int/float/bool to finite float (matches PyO3 extract::<f64>() + is_finite); else None."""
+    if isinstance(v, (int, float)):
+        try:
+            f = float(v)
+        except OverflowError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
 def _safe_var(values: list[float], mean: float) -> float:
     if not values:
         return 0.0
@@ -320,18 +331,19 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                 valid = True
                 for k, v in s.items():
                     if isinstance(v, (int, float)):
-                        fv = float(v)
-                        if not math.isfinite(fv):
-                            valid = False
-                            break
-                        if k in ("x", "y") and abs(fv) > 1e7:
+                        fv = _as_finite_number(v)
+                        if fv is None:
+                            if isinstance(v, float):
+                                valid = False
+                                break
+                        elif k in ("x", "y") and abs(fv) > 1e7:
                             valid = False
                             break
                 if valid:
                     valid_scrolls += 1
             elif isinstance(s, (int, float)):
-                fv = float(s)
-                if math.isfinite(fv) and abs(fv) <= 1e7:
+                fv = _as_finite_number(s)
+                if (fv is not None and abs(fv) <= 1e7) or (fv is None and not isinstance(s, float)):
                     valid_scrolls += 1
             else:
                 valid_scrolls += 1
@@ -346,34 +358,46 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         for i, c in enumerate(clicks):
             if isinstance(c, dict):
                 valid = True
-                for k, v in c.items():
-                    if isinstance(v, (int, float)):
-                        fv = float(v)
-                        if not math.isfinite(fv):
+                for k in ("x", "y", "t"):
+                    if k in c and isinstance(c[k], (int, float)):
+                        fv = _as_finite_number(c[k])
+                        if fv is None:
+                            if isinstance(c[k], float):
+                                valid = False
+                                break
+                        elif k != "t" and abs(fv) > 1e7:
                             valid = False
                             break
-                        if k in ("x", "y", "r") and abs(fv) > 1e7:
-                            valid = False
-                            break
+
+                r_c = 0.0
+                if "r" in c:
+                    r_val = _as_finite_number(c["r"])
+                    if r_val is None or abs(r_val) > 1e7:
+                        valid = False
+                    else:
+                        r_c = max(0.0, r_val)
+
+                dur_f = None
+                if "tap_duration_ms" in c:
+                    dur_f = _as_finite_number(c["tap_duration_ms"])
+                    if dur_f is None:
+                        valid = False
+                elif "duration_ms" in c:
+                    dur_f = _as_finite_number(c["duration_ms"])
+                    if dur_f is None:
+                        valid = False
+
                 if not valid:
                     continue
 
                 valid_click_count += 1
                 if i < limit:
-                    r_c = 0.0
-                    try:
-                        r_c = float(c.get("r", 0.0))
-                    except (ValueError, TypeError):
-                        r_c = 0.0
-                    is_touch_src = str(c.get("source", "")) == "touch"
+                    is_touch_src = isinstance(c.get("source"), str) and c.get("source") == "touch"
 
-                    dur_val = c.get("tap_duration_ms", c.get("duration_ms"))
                     valid_dur = 0.0
-                    if isinstance(dur_val, (int, float)):
-                        d_f = float(dur_val)
-                        if 0.0 < d_f < 5000.0:
-                            tap_durations.append(d_f)
-                            valid_dur = d_f
+                    if dur_f is not None and 0.0 < dur_f < 5000.0:
+                        tap_durations.append(dur_f)
+                        valid_dur = dur_f
 
                     if r_c > 0.0 or is_touch_src or valid_dur > 0.0:
                         touch_click_count += 1
@@ -391,41 +415,36 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
     valid_moves = []
     if isinstance(mouse_movements, list):
         for m in mouse_movements:
-            if isinstance(m, dict) and "x" in m and "y" in m and "t" in m:
-                try:
-                    x = float(m["x"])
-                    y = float(m["y"])
-                    t = float(m["t"])
-                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(t)):
-                        continue
-                    if abs(x) > 1e7 or abs(y) > 1e7:
-                        continue
-
-                    r = 0.0
-                    if "r" in m:
-                        r_val = float(m["r"])
-                        if not math.isfinite(r_val) or abs(r_val) > 1e7:
-                            continue
-                        r = max(0.0, r_val)
-
-                    f = 0.0
-                    if "f" in m:
-                        f_val = float(m["f"])
-                        if not math.isfinite(f_val) or abs(f_val) > 1e7:
-                            continue
-                        f = max(0.0, f_val)
-
-                    is_touch_src = str(m.get("source", "")) == "touch"
-                    valid_moves.append({
-                        "x": x,
-                        "y": y,
-                        "t": t,
-                        "r": r,
-                        "f": f,
-                        "is_touch_source": is_touch_src,
-                    })
-                except (ValueError, TypeError, OverflowError):
+            if isinstance(m, dict):
+                x = _as_finite_number(m.get("x"))
+                y = _as_finite_number(m.get("y"))
+                t = _as_finite_number(m.get("t"))
+                if x is None or y is None or t is None or abs(x) > 1e7 or abs(y) > 1e7:
                     continue
+
+                r = 0.0
+                if "r" in m:
+                    r_val = _as_finite_number(m["r"])
+                    if r_val is None or abs(r_val) > 1e7:
+                        continue
+                    r = max(0.0, r_val)
+
+                f = 0.0
+                if "f" in m:
+                    f_val = _as_finite_number(m["f"])
+                    if f_val is None or abs(f_val) > 1e7:
+                        continue
+                    f = max(0.0, f_val)
+
+                is_touch_src = isinstance(m.get("source"), str) and m.get("source") == "touch"
+                valid_moves.append({
+                    "x": x,
+                    "y": y,
+                    "t": t,
+                    "r": r,
+                    "f": f,
+                    "is_touch_source": is_touch_src,
+                })
     # engine.py has_capacitive_data ile aynı: touch_event_count > 0 veya tap_count > 0.
     touch_evidence = (
         bool(tap_durations)
@@ -455,30 +474,30 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                 for kn in ["t", "down", "time"]:
                     v = k.get(kn)
                     if isinstance(v, (int, float)):
-                        fv = float(v)
-                        if not math.isfinite(fv):
-                            has_non_finite = True
-                            break
-                        if t_val is None:
+                        fv = _as_finite_number(v)
+                        if fv is None:
+                            if isinstance(v, float):
+                                has_non_finite = True
+                                break
+                        elif t_val is None:
                             t_val = fv
                 if has_non_finite or t_val is None:
                     continue
 
-                if "up" in k and isinstance(k["up"], (int, float)) and not math.isfinite(float(k["up"])):
+                up_num = _as_finite_number(k.get("up"))
+                if "up" in k and isinstance(k["up"], float) and up_num is None:
                     continue
-                if "duration_ms" in k and isinstance(k["duration_ms"], (int, float)) and not math.isfinite(float(k["duration_ms"])):
+                dur_num = _as_finite_number(k.get("duration_ms"))
+                if "duration_ms" in k and isinstance(k["duration_ms"], float) and dur_num is None:
                     continue
-                if "down" in k and isinstance(k["down"], (int, float)) and not math.isfinite(float(k["down"])):
+                down_num = _as_finite_number(k.get("down"))
+                if "down" in k and isinstance(k["down"], float) and down_num is None:
                     continue
 
                 if k_type == "down":
                     pending_downs.setdefault(k_key, []).append((t_val, k.get("is_freq_digraph")))
                 elif k_type == "up":
-                    up_val = k.get("up")
-                    if isinstance(up_val, (int, float)):
-                        up_t = float(up_val)
-                    else:
-                        up_t = t_val
+                    up_t = up_num if up_num is not None else t_val
 
                     down_freq = k.get("is_freq_digraph")
                     if pending_downs.get(k_key):
@@ -489,14 +508,13 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                         if down_freq is not None:
                             entry["is_freq_digraph"] = bool(down_freq)
                         detailed.append(entry)
-                    elif "duration_ms" in k and isinstance(k["duration_ms"], (int, float)):
-                        dur = float(k["duration_ms"])
-                        entry = {"key": k_key, "down": up_t - dur, "up": up_t}
+                    elif dur_num is not None:
+                        entry = {"key": k_key, "down": up_t - dur_num, "up": up_t}
                         if down_freq is not None:
                             entry["is_freq_digraph"] = bool(down_freq)
                         detailed.append(entry)
-                    elif "down" in k and isinstance(k["down"], (int, float)):
-                        entry = {"key": k_key, "down": float(k["down"]), "up": up_t}
+                    elif down_num is not None:
+                        entry = {"key": k_key, "down": down_num, "up": up_t}
                         if down_freq is not None:
                             entry["is_freq_digraph"] = bool(down_freq)
                         detailed.append(entry)
@@ -521,29 +539,26 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
                     for kn in ["t", "down", "time"]:
                         v = k.get(kn)
                         if isinstance(v, (int, float)):
-                            fv = float(v)
-                            if not math.isfinite(fv):
-                                has_non_finite = True
-                                break
-                            if t_val is None:
+                            fv = _as_finite_number(v)
+                            if fv is None:
+                                if isinstance(v, float):
+                                    has_non_finite = True
+                                    break
+                            elif t_val is None:
                                 t_val = fv
                     if has_non_finite or t_val is None:
                         continue
 
-                    if "up" in k and isinstance(k["up"], (int, float)) and not math.isfinite(float(k["up"])):
+                    up_final = _as_finite_number(k.get("up"))
+                    if "up" in k and isinstance(k["up"], float) and up_final is None:
                         continue
-                    if "duration_ms" in k and isinstance(k["duration_ms"], (int, float)) and not math.isfinite(float(k["duration_ms"])):
+                    dur_val = _as_finite_number(k.get("duration_ms"))
+                    if "duration_ms" in k and isinstance(k["duration_ms"], float) and dur_val is None:
                         continue
 
                     key_str = str(k.get("key", "unknown"))
-                    up_val = k.get("up")
-                    dur_val = k.get("duration_ms")
-                    if up_val is not None and isinstance(up_val, (int, float)):
-                        up_final = float(up_val)
-                    elif dur_val is not None and isinstance(dur_val, (int, float)):
-                        up_final = t_val + float(dur_val)
-                    else:
-                        up_final = None
+                    if up_final is None and dur_val is not None:
+                        up_final = t_val + dur_val
 
                     entry = {"key": key_str, "down": t_val, "up": up_final}
                     if "is_freq_digraph" in k:

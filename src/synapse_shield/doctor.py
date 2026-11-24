@@ -143,7 +143,7 @@ def check_cryptographic_engine() -> dict[str, Any]:
 
 
 def check_storage_wal() -> dict[str, Any]:
-    from synapse_shield.storage import get_storage
+    from synapse_shield.storage import NonceResult, get_storage, normalize_nonce_result
 
     server_missing = None
     try:
@@ -173,12 +173,21 @@ def check_storage_wal() -> dict[str, Any]:
 
         storage = get_storage()
         test_nonce = f"doctor_audit_{int(time.time() * 1000)}"
-        c1 = storage.consume_nonce(test_nonce, ttl_sec=10)
-        c2 = storage.consume_nonce(test_nonce, ttl_sec=10)
-        replay_ok = c1 is True and c2 is False
+        c1 = normalize_nonce_result(storage.consume_nonce(test_nonce, ttl_sec=10))
+        c2 = normalize_nonce_result(storage.consume_nonce(test_nonce, ttl_sec=10))
+        unavailable = c1 is NonceResult.UNAVAILABLE or c2 is NonceResult.UNAVAILABLE
+        replay_ok = c1 is NonceResult.FRESH and c2 is NonceResult.REPLAY
 
         is_wal = journal_mode == "wal"
-        msg = f"SQLite DB ok ({DB_FILE}, journal: {journal_mode}, atomic nonce: ok)"
+        if unavailable:
+            msg = f"Nonce store unavailable ({DB_FILE}, journal: {journal_mode}, atomic nonce: unavailable)"
+        elif replay_ok:
+            msg = f"SQLite DB ok ({DB_FILE}, journal: {journal_mode}, atomic nonce: ok)"
+        else:
+            msg = (
+                f"Replay defense check failed ({DB_FILE}, journal: {journal_mode}, "
+                f"atomic nonce: {c1.value}/{c2.value})"
+            )
         if server_missing:
             msg += (
                 f" | Server extras missing ({server_missing}): "
