@@ -64,6 +64,15 @@ def _run_bump(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def test_bump_version_preserves_lf_and_crlf_and_only_changes_version(tmp_path: Path) -> None:
     before = _copy_version_tree(tmp_path)
+    # Make the fixture deterministic on every OS (git checks files out with LF on Linux and may use CRLF on
+    # Windows): force one LF file and one CRLF file in the temporary tree.
+    lf_rel, crlf_rel = "src/synapse_shield/static/synapse-sdk.js", "pyproject.toml"
+    lf_bytes = before[lf_rel].replace(b"\r\n", b"\n")
+    crlf_bytes = before[crlf_rel].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    (tmp_path / lf_rel).write_bytes(lf_bytes)
+    (tmp_path / crlf_rel).write_bytes(crlf_bytes)
+    before[lf_rel] = lf_bytes
+    before[crlf_rel] = crlf_bytes
     old_ver = _current_repo_version()
     new_ver = "0.12.2"
 
