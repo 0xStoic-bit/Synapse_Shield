@@ -2,14 +2,15 @@
 Synapse Shield - Kinematic Feature Extractor v0.10.0 (Native Rust Core Accelerated & Mobile SDK v2.0)
 """
 
-import math
+from collections import defaultdict, deque
 import logging
+import math
 import re
 from typing import Any
 
 import numpy as np
 
-from ._native import NATIVE_ERRORS
+from ._native import NATIVE_ERRORS, record_native_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ def evaluate_curvature_zerocopy(x: Any, y: Any, t: Any) -> dict[str, float]:
         try:
             return synapse_core_rs.evaluate_curvature_zerocopy_rs(x, y, t)
         except NATIVE_ERRORS as e:
+            record_native_fallback("evaluate_curvature")
             logger.warning("[Synapse Shield] Zero-copy curvature SIMD failed (%s), falling back to Python", e)
 
     # NumPy fallback
@@ -219,6 +221,7 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
         try:
             return synapse_core_rs.extract_features_rs(telemetry)
         except NATIVE_ERRORS as e:
+            record_native_fallback("extract_features")
             logger.warning("[Synapse Shield] Native Rust feature extraction failed (%s), falling back to Python", e)
 
     features = {
@@ -861,59 +864,139 @@ class MultimodalTokenizer:
         Veri eksikse: Zero Padding
         Veri fazlaysa: Truncation (Sondan kesilir)
         """
-        mouse_movements = telemetry.get("mouse_movements", [])
-        if not isinstance(mouse_movements, list):
-            mouse_movements = []
+        if self.max_mouse_steps <= 0:
+            return []
 
-        valid_moves = []
+        mouse_movements = telemetry.get("mouse_movements", [])
+        if not isinstance(mouse_movements, list) or not mouse_movements:
+            return [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(self.max_mouse_steps)]
+
+        k_cap = self.max_mouse_steps + 2
+        xs: list[float] = []
+        ys: list[float] = []
+        ts: list[float] = []
+
+        if len(mouse_movements) > k_cap:
+            # Fast path for long sorted traces: verify monotonic t in one cheap pass,
+            # then parse (x, y, t) only for the last k_cap valid entries.
+            prev_t = -math.inf
+            all_sorted = True
+            for m in mouse_movements:
+                if type(m) is not dict:
+                    all_sorted = False
+                    break
+                t_raw = m.get("t")
+                if t_raw is None:
+                    all_sorted = False
+                    break
+                if type(t_raw) is not float:
+                    try:
+                        t_raw = float(t_raw)
+                    except (ValueError, TypeError):
+                        continue
+                if not (t_raw >= prev_t):
+                    all_sorted = False
+                    break
+                prev_t = t_raw
+
+            if all_sorted:
+                xa, ya, ta = xs.append, ys.append, ts.append
+                for m in reversed(mouse_movements):
+                    try:
+                        xv = float(m["x"])
+                        yv = float(m["y"])
+                        tv = float(m["t"])
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    xa(xv)
+                    ya(yv)
+                    ta(tv)
+                    if len(ts) == k_cap:
+                        break
+                if len(ts) <= 3:
+                    return [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(self.max_mouse_steps)]
+                xs.reverse()
+                ys.reverse()
+                ts.reverse()
+            else:
+                xs, ys, ts = self._extract_and_tail_mouse(mouse_movements, k_cap)
+        else:
+            xs, ys, ts = self._extract_and_tail_mouse(mouse_movements, k_cap)
+
+        if len(ts) <= 3:
+            return [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(self.max_mouse_steps)]
+
+        with np.errstate(all="ignore"):
+            x_arr = np.asarray(xs, dtype=np.float64)
+            y_arr = np.asarray(ys, dtype=np.float64)
+            t_arr = np.asarray(ts, dtype=np.float64)
+
+            dx = x_arr[1:] - x_arr[:-1]
+            dy = y_arr[1:] - y_arr[:-1]
+            dt = t_arr[1:] - t_arr[:-1]
+            np.maximum(dt, 0.1, out=dt)
+            vel = np.sqrt(dx * dx + dy * dy)
+            vel /= dt
+            acc = (vel[1:] - vel[:-1]) / dt[1:]
+            jerk = (acc[1:] - acc[:-1]) / dt[2:]
+
+        n_rows = jerk.shape[0]
+        if n_rows > self.max_mouse_steps:
+            sl = slice(n_rows - self.max_mouse_steps, n_rows)
+            out = np.empty((self.max_mouse_steps, 5), dtype=np.float64)
+            out[:, 0] = dx[2:][sl]
+            out[:, 1] = dy[2:][sl]
+            out[:, 2] = dt[2:][sl]
+            out[:, 3] = vel[2:][sl]
+            out[:, 4] = jerk[sl]
+        else:
+            out = np.zeros((self.max_mouse_steps, 5), dtype=np.float64)
+            out[:n_rows, 0] = dx[2:]
+            out[:n_rows, 1] = dy[2:]
+            out[:n_rows, 2] = dt[2:]
+            out[:n_rows, 3] = vel[2:]
+            out[:n_rows, 4] = jerk
+        return out.tolist()
+
+    @staticmethod
+    def _extract_and_tail_mouse(mouse_movements: list, k_cap: int) -> tuple[list[float], list[float], list[float]]:
+        """Extract valid (x, y, t) tuples, stably sort by t if out of order, and keep last k_cap."""
+        xs: list[float] = []
+        ys: list[float] = []
+        ts: list[float] = []
+        xs_append = xs.append
+        ys_append = ys.append
+        ts_append = ts.append
+        prev_t = -math.inf
+        is_sorted = True
+
         for m in mouse_movements:
-            if isinstance(m, dict) and "x" in m and "y" in m and "t" in m:
+            if isinstance(m, dict):
                 try:
                     x = float(m["x"])
                     y = float(m["y"])
                     t = float(m["t"])
-                    valid_moves.append({"x": x, "y": y, "t": t})
-                except (ValueError, TypeError):
-                    pass
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if not (t >= prev_t):
+                    is_sorted = False
+                prev_t = t
+                xs_append(x)
+                ys_append(y)
+                ts_append(t)
 
-        valid_moves = sorted(valid_moves, key=lambda m: m["t"])
+        n_valid = len(ts)
+        if n_valid <= 3:
+            return xs, ys, ts
+        if is_sorted:
+            if n_valid > k_cap:
+                return xs[-k_cap:], ys[-k_cap:], ts[-k_cap:]
+            return xs, ys, ts
 
-        if len(valid_moves) > self.max_mouse_steps + 2:
-            valid_moves = valid_moves[-(self.max_mouse_steps + 2) :]
-
-        tensor = []
-        if len(valid_moves) >= 3:
-            distances, dts, velocities, accelerations = [], [], [], []
-            for i in range(1, len(valid_moves)):
-                dx = valid_moves[i]["x"] - valid_moves[i - 1]["x"]
-                dy = valid_moves[i]["y"] - valid_moves[i - 1]["y"]
-                dt = max(0.1, valid_moves[i]["t"] - valid_moves[i - 1]["t"])
-                dist = math.sqrt(dx**2 + dy**2)
-                vel = dist / dt
-                distances.append((dx, dy, dt, vel))
-                dts.append(dt)
-                velocities.append(vel)
-
-            for i in range(1, len(velocities)):
-                acc = (velocities[i] - velocities[i - 1]) / dts[i]
-                accelerations.append(acc)
-
-            jerks = []
-            for i in range(1, len(accelerations)):
-                jerk = (accelerations[i] - accelerations[i - 1]) / dts[i + 1]
-                jerks.append(jerk)
-
-            for i in range(len(jerks)):
-                dx, dy, dt, vel = distances[i + 2]
-                tensor.append([dx, dy, dt, vel, jerks[i]])
-
-        if len(tensor) > self.max_mouse_steps:
-            tensor = tensor[-self.max_mouse_steps :]
-
-        while len(tensor) < self.max_mouse_steps:
-            tensor.append([0.0, 0.0, 0.0, 0.0, 0.0])
-
-        return tensor
+        order = sorted(range(n_valid), key=ts.__getitem__)
+        if n_valid > k_cap:
+            order = order[-k_cap:]
+        return [xs[i] for i in order], [ys[i] for i in order], [ts[i] for i in order]
 
     def tokenize_static(self, telemetry: dict) -> list:
         """
@@ -921,88 +1004,108 @@ class MultimodalTokenizer:
         [key_count, avg_interval, interval_var, hold_time_avg, hold_time_var, scroll_count, avg_scroll_speed, scroll_accel_var]
         """
         keystrokes = telemetry.get("keystrokes", [])
-        if not isinstance(keystrokes, list):
-            keystrokes = []
-        else:
-            keystrokes = keystrokes[:150]  # DoS koruması
-
-        valid_keys = [k for k in keystrokes if isinstance(k, dict) and "t" in k and "type" in k]
-        sorted_keys = sorted(valid_keys, key=lambda k: k["t"])
-
-        key_count = len([k for k in sorted_keys if k["type"] == "down"])
-
-        downs = [k for k in sorted_keys if k["type"] == "down"]
-
-        intervals = []
-        for i in range(1, len(downs)):
-            intervals.append(max(0.0, downs[i]["t"] - downs[i - 1]["t"]))
-
-        avg_interval = sum(intervals) / len(intervals) if intervals else 0.0
-        interval_var = sum((x - avg_interval) ** 2 for x in intervals) / len(intervals) if intervals else 0.0
-
-        # O(N) hold_times eşleştirmesi (deque.popleft() ile O(1) çıkarma, O(N^2) CPU kilitlenmesini engelle)
-        from collections import defaultdict, deque
-
-        pending_downs = defaultdict(deque)
-        hold_times = []
-
-        for k in sorted_keys:
-            k_type = k.get("type")
-            t_val = k.get("t", 0.0)
-            k_code = k.get("code") or k.get("key") or "default"
-            if k_type == "down":
-                pending_downs[k_code].append(t_val)
-            elif k_type == "up":
-                if pending_downs[k_code]:
-                    down_t = pending_downs[k_code].popleft()
-                    if t_val >= down_t:
-                        hold_times.append(t_val - down_t)
-                elif pending_downs["default"]:
-                    down_t = pending_downs["default"].popleft()
-                    if t_val >= down_t:
-                        hold_times.append(t_val - down_t)
-
-        hold_time_avg = sum(hold_times) / len(hold_times) if hold_times else 0.0
-        hold_time_var = sum((x - hold_time_avg) ** 2 for x in hold_times) / len(hold_times) if hold_times else 0.0
-
         scrolls = telemetry.get("scrolls", [])
-        if not isinstance(scrolls, list):
-            scrolls = []
-        else:
-            scrolls = scrolls[:150]  # DoS koruması
+        has_keys = isinstance(keystrokes, list) and bool(keystrokes)
+        has_scrolls = isinstance(scrolls, list) and bool(scrolls)
+        if not has_keys and not has_scrolls:
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-        valid_scrolls = [s for s in scrolls if isinstance(s, dict) and "t" in s and "y" in s]
-        valid_scrolls = sorted(valid_scrolls, key=lambda s: s["t"])
+        key_count = 0
+        avg_interval = 0.0
+        interval_var = 0.0
+        hold_time_avg = 0.0
+        hold_time_var = 0.0
 
-        scroll_count = len(valid_scrolls)
-        scroll_speeds = []
-        for i in range(1, len(valid_scrolls)):
-            dy = abs(valid_scrolls[i]["y"] - valid_scrolls[i - 1]["y"])
-            dt = max(0.1, valid_scrolls[i]["t"] - valid_scrolls[i - 1]["t"])
-            scroll_speeds.append(dy / dt)
+        if has_keys:
+            valid_keys = []
+            prev_t = None
+            is_sorted = True
+            for k in keystrokes[:150]:  # DoS koruması
+                if isinstance(k, dict) and "t" in k and "type" in k:
+                    t_val = k["t"]
+                    if prev_t is not None and not (t_val >= prev_t):
+                        is_sorted = False
+                    prev_t = t_val
+                    valid_keys.append(k)
 
-        avg_scroll_speed = sum(scroll_speeds) / len(scroll_speeds) if scroll_speeds else 0.0
+            if valid_keys:
+                sorted_keys = valid_keys if is_sorted else sorted(valid_keys, key=lambda k: k["t"])
+                down_ts: list[float] = []
+                pending_downs: defaultdict[Any, deque] = defaultdict(deque)
+                hold_times: list[float] = []
 
-        scroll_accels = []
-        for i in range(1, len(scroll_speeds)):
-            dt = max(0.1, valid_scrolls[i + 1]["t"] - valid_scrolls[i]["t"])
-            scroll_accels.append((scroll_speeds[i] - scroll_speeds[i - 1]) / dt)
+                for k in sorted_keys:
+                    k_type = k["type"]
+                    t_val = k["t"]
+                    k_code = k.get("code") or k.get("key") or "default"
+                    if k_type == "down":
+                        down_ts.append(t_val)
+                        pending_downs[k_code].append(t_val)
+                    elif k_type == "up":
+                        if pending_downs[k_code]:
+                            down_t = pending_downs[k_code].popleft()
+                            if t_val >= down_t:
+                                hold_times.append(t_val - down_t)
+                        elif pending_downs["default"]:
+                            down_t = pending_downs["default"].popleft()
+                            if t_val >= down_t:
+                                hold_times.append(t_val - down_t)
 
-        scroll_accel_var = (
-            sum((a - (sum(scroll_accels) / len(scroll_accels))) ** 2 for a in scroll_accels) / len(scroll_accels)
-            if scroll_accels
-            else 0.0
-        )
+                key_count = len(down_ts)
+                with np.errstate(all="ignore"):
+                    if key_count >= 2:
+                        intervals = np.maximum(0.0, np.diff(np.asarray(down_ts, dtype=np.float64)))
+                        avg_interval = float(intervals.mean())
+                        interval_var = float(intervals.var())
+
+                    if hold_times:
+                        ht_arr = np.asarray(hold_times, dtype=np.float64)
+                        hold_time_avg = float(ht_arr.mean())
+                        hold_time_var = float(ht_arr.var())
+
+        scroll_count = 0
+        avg_scroll_speed = 0.0
+        scroll_accel_var = 0.0
+
+        if has_scrolls:
+            scroll_ts: list[float] = []
+            scroll_ys: list[float] = []
+            prev_st = None
+            s_sorted = True
+            for s in scrolls[:150]:  # DoS koruması
+                if isinstance(s, dict) and "t" in s and "y" in s:
+                    st = s["t"]
+                    if prev_st is not None and not (st >= prev_st):
+                        s_sorted = False
+                    prev_st = st
+                    scroll_ts.append(st)
+                    scroll_ys.append(s["y"])
+
+            scroll_count = len(scroll_ts)
+            if scroll_count >= 2:
+                if not s_sorted:
+                    order = sorted(range(scroll_count), key=scroll_ts.__getitem__)
+                    scroll_ts = [scroll_ts[i] for i in order]
+                    scroll_ys = [scroll_ys[i] for i in order]
+                with np.errstate(all="ignore"):
+                    st_arr = np.asarray(scroll_ts, dtype=np.float64)
+                    sy_arr = np.asarray(scroll_ys, dtype=np.float64)
+                    sdt = np.maximum(0.1, np.diff(st_arr))
+                    speeds = np.abs(np.diff(sy_arr)) / sdt
+                    avg_scroll_speed = float(speeds.mean())
+                    if speeds.shape[0] >= 2:
+                        accels = np.diff(speeds) / sdt[1:]
+                        scroll_accel_var = float(accels.var())
 
         return [
             float(key_count),
-            float(avg_interval),
-            float(interval_var),
-            float(hold_time_avg),
-            float(hold_time_var),
+            avg_interval,
+            interval_var,
+            hold_time_avg,
+            hold_time_var,
             float(scroll_count),
-            float(avg_scroll_speed),
-            float(scroll_accel_var),
+            avg_scroll_speed,
+            scroll_accel_var,
         ]
 
     def fuse(self, telemetry: dict) -> dict:

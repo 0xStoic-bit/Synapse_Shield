@@ -16,11 +16,20 @@ try:
         registry=registry,
     )
 
+    LATENCY_BUCKETS = (0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0)
+
     synapse_inference_latency_seconds = Histogram(
         "synapse_inference_latency_seconds",
-        "Time spent running the behavioral inference engine",
+        "Time spent running analyze_behavior (inference only; excludes token, fingerprint, and storage overhead)",
         registry=registry,
-        buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 1.0),
+        buckets=LATENCY_BUCKETS,
+    )
+
+    synapse_request_duration_seconds = Histogram(
+        "synapse_request_duration_seconds",
+        "End-to-end Synapse Shield request decision duration (token, fingerprint, storage, and inference)",
+        registry=registry,
+        buckets=LATENCY_BUCKETS,
     )
 
     synapse_replays_detected_total = Counter(
@@ -76,11 +85,33 @@ try:
         registry=registry,
     )
 
+    synapse_nonce_store_unavailable_total = Counter(
+        "synapse_nonce_store_unavailable_total",
+        "Total 503 responses caused by nonce storage unavailability",
+        ["path"],
+        registry=registry,
+    )
+
+    synapse_native_fallback_total = Counter(
+        "synapse_native_fallback_total",
+        "Total native Rust PyO3 exceptions or panics that fell back to Python or SQLite",
+        ["site"],
+        registry=registry,
+    )
+
+    synapse_proxy_config_warnings_total = Counter(
+        "synapse_proxy_config_warnings_total",
+        "Reverse proxy header configuration warnings detected on trusted proxy requests",
+        ["kind"],
+        registry=registry,
+    )
+
     METRICS_ENABLED = True
 except ImportError:
     METRICS_ENABLED = False
     synapse_requests_total = None
     synapse_inference_latency_seconds = None
+    synapse_request_duration_seconds = None
     synapse_replays_detected_total = None
     synapse_trajectory_replay_total = None
     synapse_active_bans = None
@@ -89,3 +120,6 @@ except ImportError:
     synapse_shadow_cohort_total = None
     synapse_shadow_outcomes_total = None
     synapse_shadow_rules_total = None
+    synapse_nonce_store_unavailable_total = None
+    synapse_native_fallback_total = None
+    synapse_proxy_config_warnings_total = None

@@ -39,13 +39,14 @@ NAMED_KEYS = frozenset({
     "f19", "f20", "f21", "f22", "f23", "f24",
 })
 _SAFE_VALUES = {"masked", "unknown"}
+_FAST_SAFE = frozenset({"masked", "unknown", ""}) | NAMED_KEYS
 
 
 def safe_key_name(key: Any) -> str:
     """Return the key name if it is a named key, otherwise "masked"."""
     if key is None or key == "":
         return "unknown"
-    k = str(key)
+    k = key if type(key) is str else str(key)
     if k in _SAFE_VALUES or k.lower() in NAMED_KEYS:
         return k
     return "masked"
@@ -65,7 +66,12 @@ def sanitize_keystrokes(keystrokes: Any) -> Any:
     """
     if not isinstance(keystrokes, list):
         return keystrokes
-    if not any(isinstance(k, dict) and _is_raw_text(k.get("key")) for k in keystrokes):
+    for k in keystrokes:
+        if isinstance(k, dict):
+            key = k.get("key")
+            if key is not None and not (type(key) is str and key in _FAST_SAFE) and _is_raw_text(key):
+                break
+    else:
         return keystrokes
 
     out: list[Any] = []
@@ -76,7 +82,8 @@ def sanitize_keystrokes(keystrokes: Any) -> Any:
             out.append(k)
             continue
         ev = dict(k)
-        raw = str(k.get("key", "") or "").lower()
+        raw_key = k.get("key", "")
+        raw = (raw_key if type(raw_key) is str else str(raw_key or "")).lower()
         ev_type = k.get("type")
         if ev_type == "up":
             queue = pending.get(raw)
@@ -88,7 +95,12 @@ def sanitize_keystrokes(keystrokes: Any) -> Any:
                 pending.setdefault(raw, []).append(flag)
         if "is_freq_digraph" not in ev:
             ev["is_freq_digraph"] = flag
-        ev["key"] = safe_key_name(k.get("key"))
+        if raw_key is None or raw_key == "":
+            ev["key"] = "unknown"
+        elif type(raw_key) is str and (raw_key in _SAFE_VALUES or raw in NAMED_KEYS):
+            ev["key"] = raw_key
+        else:
+            ev["key"] = "masked"
         out.append(ev)
     return out
 

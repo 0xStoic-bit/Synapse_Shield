@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import functools
 import json
 import os
 import sqlite3
@@ -679,7 +680,9 @@ async def get_challenge(request: Request):
     return generate_challenge(client_ip=ip, user_agent=ua)
 
 
-def _nonce_store_unavailable_response() -> JSONResponse:
+def _nonce_store_unavailable_response(path: str = "token") -> JSONResponse:
+    if prom.METRICS_ENABLED and prom.synapse_nonce_store_unavailable_total is not None:
+        prom.synapse_nonce_store_unavailable_total.labels(path=path).inc()
     return JSONResponse(
         status_code=503,
         headers={"Retry-After": "1"},
@@ -695,7 +698,21 @@ def _nonce_store_unavailable_response() -> JSONResponse:
     )
 
 
+def _observe_request_duration(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            if prom.METRICS_ENABLED and prom.synapse_request_duration_seconds is not None:
+                prom.synapse_request_duration_seconds.observe(time.perf_counter() - start)
+
+    return wrapper
+
+
 @app.post("/api/score")
+@_observe_request_duration
 async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
     raw_body = await request.body()
     if len(raw_body) > 262_144:
@@ -755,7 +772,7 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
                 raise
             except Exception as e:
                 logger.warning("Failed to record 503 request count (%s)", e)
-            return _nonce_store_unavailable_response()
+            return _nonce_store_unavailable_response(path="token")
         # Replay / sahte / bozuk / relay token: yalnızca IP düzeyindeki 4-vuruş ban sayacına yazılır.
         # Cihaz (IP+UA) +50 cezası VERİLMEZ: SDK ağ-hatası retry'ı veya çift tıklama aynı token'ı yeniden
         # gönderir; o istek reddedilir (replay) ama gerçek kullanıcının sonraki temiz isteği cezasız kalır.
@@ -806,9 +823,16 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
     ip_session_id = ip_shape_session_id(ip)
     ip_history = await asyncio.to_thread(get_storage().get_session_telemetries, ip_session_id, 300)
 
-    bot_score, classification, reasons, details = await asyncio.to_thread(
-        analyze_behavior, telemetry, recent_count, is_ip_penalized, False, session_history, ip_history=ip_history
-    )
+    def _run_inference():
+        t0 = time.perf_counter()
+        result = analyze_behavior(
+            telemetry, recent_count, is_ip_penalized, False, session_history, ip_history=ip_history
+        )
+        if prom.METRICS_ENABLED and prom.synapse_inference_latency_seconds is not None:
+            prom.synapse_inference_latency_seconds.observe(time.perf_counter() - t0)
+        return result
+
+    bot_score, classification, reasons, details = await asyncio.to_thread(_run_inference)
     threat_type = details.get("threat_type", "CLEAN_HUMAN" if classification == "Human" else "UNKNOWN_ANOMALY")
 
     feat = details.get("features", {}) if isinstance(details, dict) else {}
@@ -849,7 +873,7 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
                 pow_salt, str(pow_nonce), client_ip=ip
             )
             if pow_reason == NONCE_STORE_UNAVAILABLE:
-                return _nonce_store_unavailable_response()
+                return _nonce_store_unavailable_response(path="pow")
 
         if is_pow_valid:
             bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))
@@ -1136,6 +1160,7 @@ async def get_metrics(request: Request):
         try:
             metrics["rust_engine"] = synapse_core_rs.get_state_engine_stats_rs()
         except _native.NATIVE_ERRORS as e:
+            _native.record_native_fallback("state_engine_stats")
             metrics["error"] = str(e)
             
     return metrics

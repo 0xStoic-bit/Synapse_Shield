@@ -34,6 +34,11 @@ pub struct StateEngine {
     ip_bans: HashMap<String, u64>,
     max_ip_bans: usize,
     capacity_dropped_bans: usize,
+    /// Conservative lower bound on active/stored ban expiries (u64::MAX when empty).
+    /// May be lower than the true minimum after unban/extension, never higher.
+    min_ban_expiry: u64,
+    #[cfg(test)]
+    ban_scan_count: usize,
 }
 
 impl StateEngine {
@@ -54,6 +59,9 @@ impl StateEngine {
             ip_bans: HashMap::with_capacity(1024),
             max_ip_bans: DEFAULT_MAX_IP_BANS,
             capacity_dropped_bans: 0,
+            min_ban_expiry: u64::MAX,
+            #[cfg(test)]
+            ban_scan_count: 0,
         }
     }
 
@@ -75,6 +83,30 @@ impl StateEngine {
         self.max_ip_bans = max_ip_bans;
     }
 
+    /// Evicts expired IP bans only when at least one entry may have expired (`now_epoch >= min_ban_expiry`).
+    /// Recomputes `min_ban_expiry` in the same pass so subsequent checks skip scanning in O(1).
+    fn evict_expired_bans(&mut self, now_epoch: u64) {
+        if self.ip_bans.is_empty() || now_epoch < self.min_ban_expiry {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.ban_scan_count += 1;
+        }
+        let mut next_min = u64::MAX;
+        self.ip_bans.retain(|_, &mut exp| {
+            if exp > now_epoch {
+                if exp < next_min {
+                    next_min = exp;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        self.min_ban_expiry = next_min;
+    }
+
     /// Rotate buckets if the time window has elapsed.
     /// Drops the old previous bucket in O(1) time without iterating or disk locks.
     fn maybe_rotate(&mut self) {
@@ -90,7 +122,7 @@ impl StateEngine {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            self.ip_bans.retain(|_, &mut exp| exp > now_epoch);
+            self.evict_expired_bans(now_epoch);
         }
     }
 
@@ -132,19 +164,22 @@ impl StateEngine {
 
     /// Bans an IP in the L1 In-Memory Cache until expires_at_epoch.
     pub fn ban_ip(&mut self, ip: &str, expires_at_epoch: u64) {
-        // If already present, update expiration
+        // If already present, update expiration and keep min_ban_expiry conservative
         if let Some(exp) = self.ip_bans.get_mut(ip) {
             *exp = expires_at_epoch;
+            if expires_at_epoch < self.min_ban_expiry {
+                self.min_ban_expiry = expires_at_epoch;
+            }
             return;
         }
 
-        // If at or over capacity, evict expired entries first
+        // If at or over capacity, evict expired entries only when now >= min_ban_expiry
         if self.ip_bans.len() >= self.max_ip_bans {
             let now_epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            self.ip_bans.retain(|_, &mut exp| exp > now_epoch);
+            self.evict_expired_bans(now_epoch);
         }
 
         // If still full after evicting expired entries, skip insert (still persisted on disk)
@@ -154,11 +189,17 @@ impl StateEngine {
         }
 
         self.ip_bans.insert(ip.to_string(), expires_at_epoch);
+        if expires_at_epoch < self.min_ban_expiry {
+            self.min_ban_expiry = expires_at_epoch;
+        }
     }
 
     /// Removes an IP from the L1 In-Memory Cache.
     pub fn unban_ip(&mut self, ip: &str) {
         self.ip_bans.remove(ip);
+        if self.ip_bans.is_empty() {
+            self.min_ban_expiry = u64::MAX;
+        }
     }
 
     /// Hydrates the L1 cache from SQLite on cold-start/restart.
@@ -182,6 +223,11 @@ impl StateEngine {
         self.ip_bans.clear();
         self.capacity_dropped_nonces = 0;
         self.capacity_dropped_bans = 0;
+        self.min_ban_expiry = u64::MAX;
+        #[cfg(test)]
+        {
+            self.ban_scan_count = 0;
+        }
         self.last_rotation = Instant::now();
     }
 
@@ -422,5 +468,158 @@ mod tests {
         // Replay of long nonce still works flawlessly
         assert!(engine.consume_nonce(&long_nonce));
         assert!(!engine.consume_nonce(&long_nonce));
+    }
+
+    #[test]
+    fn test_full_active_table_skips_scan_and_drops_in_o1() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut engine = StateEngine::with_duration(Duration::from_millis(10));
+        engine.set_capacity_limits(100, 3);
+
+        engine.ban_ip("10.0.0.1", now + 1000);
+        engine.ban_ip("10.0.0.2", now + 2000);
+        engine.ban_ip("10.0.0.3", now + 3000);
+        assert_eq!(engine.ban_scan_count, 0);
+
+        for i in 0..10 {
+            engine.ban_ip(&format!("198.51.100.{i}"), now + 1000);
+        }
+
+        assert_eq!(
+            engine.ban_scan_count, 0,
+            "Full active ban table must skip O(n) retain scan"
+        );
+        let (_, _, active, _, dropped_bans) = engine.get_stats();
+        assert_eq!(active, 3);
+        assert_eq!(dropped_bans, 10);
+        assert!(engine.is_ip_banned("10.0.0.1", now));
+        assert!(engine.is_ip_banned("10.0.0.2", now));
+        assert!(engine.is_ip_banned("10.0.0.3", now));
+
+        // Rotation with only active bans must also skip retain scan
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(engine.consume_nonce("nonce_rotate"));
+        assert_eq!(
+            engine.ban_scan_count, 0,
+            "maybe_rotate must skip retain scan when nothing can be expired"
+        );
+    }
+
+    #[test]
+    fn test_full_table_with_expired_evicts_and_inserts() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut engine = StateEngine::new(60);
+        engine.set_capacity_limits(100, 3);
+
+        engine.ban_ip("10.0.0.1", 1); // expired
+        engine.ban_ip("10.0.0.2", now + 500);
+        engine.ban_ip("10.0.0.3", now + 1000);
+
+        engine.ban_ip("10.0.0.4", now + 2000);
+        assert_eq!(engine.ban_scan_count, 1);
+        let (_, _, active, _, dropped_bans) = engine.get_stats();
+        assert_eq!(active, 3);
+        assert_eq!(dropped_bans, 0);
+        assert!(!engine.is_ip_banned("10.0.0.1", now));
+        assert!(engine.is_ip_banned("10.0.0.4", now));
+
+        // Subsequent ban when all remaining are active skips scan
+        engine.ban_ip("10.0.0.5", now + 2000);
+        assert_eq!(engine.ban_scan_count, 1);
+        let (_, _, _, _, dropped_after) = engine.get_stats();
+        assert_eq!(dropped_after, 1);
+    }
+
+    #[test]
+    fn test_min_ban_expiry_after_update_and_unban() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        // 1. Update shortening expiry below min_ban_expiry must still trigger eviction
+        let mut engine = StateEngine::new(60);
+        engine.set_capacity_limits(100, 2);
+        engine.ban_ip("10.0.0.1", now + 1000);
+        engine.ban_ip("10.0.0.2", now + 2000);
+        engine.ban_ip("10.0.0.2", 1); // shortened to expired
+        engine.ban_ip("10.0.0.3", now + 3000);
+        let (_, _, active, _, dropped) = engine.get_stats();
+        assert_eq!(active, 2);
+        assert_eq!(dropped, 0);
+        assert!(engine.is_ip_banned("10.0.0.1", now));
+        assert!(engine.is_ip_banned("10.0.0.3", now));
+        assert!(!engine.is_ip_banned("10.0.0.2", now));
+
+        // 2. Update extending the earliest-expiring IP keeps min_ban_expiry conservative,
+        //    tightening on the first scan so subsequent overflows skip scanning.
+        let mut engine2 = StateEngine::new(60);
+        engine2.set_capacity_limits(100, 2);
+        engine2.ban_ip("10.0.0.1", 1);
+        engine2.ban_ip("10.0.0.2", now + 500);
+        engine2.ban_ip("10.0.0.1", now + 1000); // extended; min_ban_expiry conservatively 1
+        engine2.ban_ip("10.0.0.3", now + 1000); // scans once, tightens min_ban_expiry -> now + 500
+        assert_eq!(engine2.ban_scan_count, 1);
+        engine2.ban_ip("10.0.0.4", now + 1000); // now < now + 500 -> skips scan
+        assert_eq!(engine2.ban_scan_count, 1);
+        let (_, _, active2, _, dropped2) = engine2.get_stats();
+        assert_eq!(active2, 2);
+        assert_eq!(dropped2, 2);
+        assert!(engine2.is_ip_banned("10.0.0.1", now));
+        assert!(engine2.is_ip_banned("10.0.0.2", now));
+
+        // 3. unban_ip on the earliest-expiring IP keeps min_ban_expiry conservative,
+        //    and unbanning to empty resets it cleanly.
+        let mut engine3 = StateEngine::new(60);
+        engine3.set_capacity_limits(100, 2);
+        engine3.ban_ip("10.0.0.1", 1);
+        engine3.ban_ip("10.0.0.2", now + 500);
+        engine3.unban_ip("10.0.0.1");
+        assert!(engine3.is_ip_banned("10.0.0.2", now));
+        engine3.ban_ip("10.0.0.3", now + 800);
+        engine3.ban_ip("10.0.0.4", now + 900); // scans once, tightens to now + 500
+        assert_eq!(engine3.ban_scan_count, 1);
+        engine3.ban_ip("10.0.0.5", now + 900); // skips scan
+        assert_eq!(engine3.ban_scan_count, 1);
+        let (_, _, active3, _, dropped3) = engine3.get_stats();
+        assert_eq!(active3, 2);
+        assert_eq!(dropped3, 2);
+
+        engine3.unban_ip("10.0.0.2");
+        engine3.unban_ip("10.0.0.3");
+        let mut engine4 = StateEngine::with_duration(Duration::from_millis(10));
+        engine4.ban_ip("10.0.0.9", 1);
+        engine4.unban_ip("10.0.0.9");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(engine4.consume_nonce("after_unban_empty"));
+        assert_eq!(engine4.ban_scan_count, 0);
+    }
+
+    #[test]
+    fn test_hydrate_bans_over_capacity_skips_scans() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut engine = StateEngine::new(60);
+        engine.set_capacity_limits(100, 3);
+        let bans: Vec<(String, u64)> = (0..10)
+            .map(|i| (format!("192.0.2.{i}"), now + 1000 + i))
+            .collect();
+        engine.hydrate_bans(bans);
+
+        assert_eq!(engine.ban_scan_count, 0);
+        let (_, _, active, _, dropped) = engine.get_stats();
+        assert_eq!(active, 3);
+        assert_eq!(dropped, 7);
     }
 }

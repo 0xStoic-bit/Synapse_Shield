@@ -125,7 +125,7 @@ export default function Page() {
 
 ---
 
-## Features (v0.12.1)
+## Features (v0.12.2)
 
 - **Automatic PoW Challenge Solving (v0.10.8):** `submitProtected()` solves a gray-area `challenge_required` (HTTP 429) Proof-of-Work and retries exactly once; `solvePow()` is exported for custom flows.
 - **Universal Keystroke Zero-PII Shield (v0.10.4):** Automatic client-side masking of all single-character inputs (`rawKey.length === 1 -> "masked"`) and sensitive fields, local digraph frequency computation (`is_freq_digraph`), transmitting zero raw text or PII across the wire (GDPR & KVKK compliant).

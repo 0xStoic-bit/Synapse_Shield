@@ -6,8 +6,8 @@ import {
   fitTelemetry,
   inputEventKind,
   retryWaitMs,
-} from './timing';
-import type { SynapseInputKind } from './timing';
+} from './timing.js';
+import type { SynapseInputKind } from './timing.js';
 
 declare const Buffer: any;
 
@@ -195,6 +195,7 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
 
   // Local time at which the current challenge arrived (its age decides which telemetry the server accepts).
   let challengeFetchedAt = 0;
+  let refreshPromise: Promise<string | null> | null = null;
 
   const fetchChallenge = async (): Promise<string | null> => {
     if (typeof window === 'undefined') return null;
@@ -211,12 +212,20 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
   };
 
   const refreshChallenge = async (): Promise<string | null> => {
-    const challenge = await fetchChallenge();
-    if (challenge) {
-      currentChallenge.value = challenge;
-      challengeFetchedAt = Date.now();
-    }
-    return challenge;
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      try {
+        const challenge = await fetchChallenge();
+        if (challenge) {
+          currentChallenge.value = challenge;
+          challengeFetchedAt = Date.now();
+        }
+        return challenge;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+    return refreshPromise;
   };
 
   /**
@@ -332,7 +341,13 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
     const age = Date.now() - challengeFetchedAt;
     if (currentChallenge.value && age < MIN_CHALLENGE_AGE_MS) await sleep(MIN_CHALLENGE_AGE_MS - age);
 
+    const hadChallenge = Boolean(currentChallenge.value);
     const first = await send(getProtectedPayload());
+    if (first.status === 503) {
+      if (refreshPromise) await refreshPromise;
+      else if (!hadChallenge && !currentChallenge.value) await refreshChallenge();
+      return first;
+    }
     if (first.status !== 429) {
       reset();
       return first;
@@ -371,6 +386,10 @@ export function useSynapseShield(options: UseSynapseShieldOptions = {}) {
     challengeFetchedAt = freshAt;
 
     const second = await send(getProtectedPayload(solution));
+    if (second.status === 503) {
+      if (refreshPromise) await refreshPromise;
+      return second;
+    }
     reset();
     return second;
   };

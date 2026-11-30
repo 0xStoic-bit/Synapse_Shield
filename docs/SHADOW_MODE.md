@@ -33,7 +33,7 @@ A high `simulated_action="block"` × `outcome="completed"` count in one cohort m
 
 ## Dashboards and alerts
 
-[`deploy/monitoring/`](../deploy/monitoring/README.md) has a Grafana dashboard and Prometheus alert rules for these metrics.
+[`deploy/monitoring/`](../deploy/monitoring/README.md) has a Grafana dashboard and Prometheus alert rules for these metrics, plus an operational dashboard (`grafana-operational-health.json`) and recording rules (`recording-rules.yml`) for request latency, nonce-store outages and native fallbacks.
 
 ## Replay your own recordings offline
 

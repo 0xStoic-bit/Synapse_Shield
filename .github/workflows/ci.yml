@@ -80,7 +80,7 @@ jobs:
           PYO3_PYTHON: ${{ steps.py.outputs.python-path }}
           # The test binary links libpython (extension-module is off for `cargo test`); make it findable.
           LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
   sdk:
     name: JS SDK tests (Vanilla / React / Vue)

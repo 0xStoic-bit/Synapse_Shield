@@ -25,8 +25,26 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import math
 from typing import Any
+
+from ._native import NATIVE_ERRORS, record_native_fallback
+
+logger = logging.getLogger(__name__)
+
+try:
+    from . import synapse_core_rs
+
+    HAS_RUST_CORE = bool(synapse_core_rs.is_rust_core_active())
+except (ImportError, AttributeError):
+    try:
+        import synapse_core_rs
+
+        HAS_RUST_CORE = bool(synapse_core_rs.is_rust_core_active())
+    except (ImportError, AttributeError):
+        synapse_core_rs = None
+        HAS_RUST_CORE = False
 
 MIN_POINTS = 20
 MIN_PATH_PX = 100.0
@@ -66,8 +84,8 @@ def quantized_deltas(telemetry: Any) -> list[tuple[int, int, int]] | None:
     return deltas
 
 
-def trajectory_fingerprint(telemetry: Any, secret_key: bytes | None = None) -> str | None:
-    """Opaque 64-bit hex tag ("t_" + 16 hex) of the trajectory, or None when it is not fingerprinted."""
+def _trajectory_fingerprint_py(telemetry: Any, secret_key: bytes | None = None) -> str | None:
+    """Pure-Python reference and fallback for trajectory_fingerprint."""
     deltas = quantized_deltas(telemetry)
     if deltas is None:
         return None
@@ -77,3 +95,18 @@ def trajectory_fingerprint(telemetry: Any, secret_key: bytes | None = None) -> s
         secret_key = SECRET_KEY
     raw = _DOMAIN + ";".join(f"{dx},{dy},{dt}" for dx, dy, dt in deltas).encode("ascii")
     return "t_" + hmac.HMAC(secret_key, raw, digestmod=hashlib.sha256).hexdigest()[:16]
+
+
+def trajectory_fingerprint(telemetry: Any, secret_key: bytes | None = None) -> str | None:
+    """Opaque 64-bit hex tag ("t_" + 16 hex) of the trajectory, or None when it is not fingerprinted."""
+    if secret_key is None:
+        from synapse_shield.tokens import SECRET_KEY
+
+        secret_key = SECRET_KEY
+    if HAS_RUST_CORE and synapse_core_rs is not None and isinstance(secret_key, bytes):
+        try:
+            return synapse_core_rs.trajectory_fingerprint_rs(telemetry, secret_key)
+        except NATIVE_ERRORS as e:
+            record_native_fallback("trajectory_fingerprint")
+            logger.warning("[Synapse Shield] Native trajectory fingerprint failed (%s), falling back to Python", e)
+    return _trajectory_fingerprint_py(telemetry, secret_key=secret_key)

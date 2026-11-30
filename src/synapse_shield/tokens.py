@@ -4,6 +4,7 @@ Handles HMAC-SHA256 challenge generation, expiration, client network binding, an
 """
 
 import base64
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -12,6 +13,7 @@ import logging
 import math
 import os
 import secrets
+import socket
 import sqlite3
 import tempfile
 import time
@@ -19,6 +21,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import synapse_shield.storage as _storage_mod
 from synapse_shield.privacy import sanitize_telemetry
 from synapse_shield.storage import NonceResult, get_storage, normalize_nonce_result
 
@@ -79,6 +82,7 @@ SECRET_KEY = _load_or_generate_secret_key()
 
 
 _EVENT_TIME_FIELDS = ("t", "down", "up", "time")
+_T_ONLY_FIELDS = ("t",)
 
 
 def _ensure_table(conn):
@@ -96,9 +100,7 @@ _last_cleanup_ts = 0.0
 
 def _cleanup_expired_nonces():
     global _last_cleanup_ts
-    from synapse_shield.storage import HAS_RUST_CORE
-
-    if HAS_RUST_CORE:
+    if _storage_mod.HAS_RUST_CORE:
         return  # Rust Two-Bucket handles eviction in RAM automatically in O(1)
 
     now = time.time()
@@ -117,6 +119,27 @@ def _cleanup_expired_nonces():
         logger.warning(f"Nonce cleanup failed: {e}")
 
 
+_inet_pton = socket.inet_pton
+_AF_INET = socket.AF_INET
+_INF = math.inf
+_NINF = -math.inf
+_isfinite = math.isfinite
+_EMPTY_LIST: list[Any] = []
+
+
+@functools.lru_cache(maxsize=4096)
+def _ipaddress_subnet(ip_str: str) -> str:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if ip.version == 4:
+            return str(ipaddress.ip_network(f"{ip}/24", strict=False).network_address)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False).network_address)
+    except Exception:
+        return ip_str
+
+
 def get_client_subnet(client_ip: str | None) -> str:
     """
     Normalizes a client IP address into its routing subnet block:
@@ -128,15 +151,10 @@ def get_client_subnet(client_ip: str | None) -> str:
         return "unknown_subnet"
     ip_str = str(client_ip).strip()
     try:
-        ip = ipaddress.ip_address(ip_str)
-        if getattr(ip, "ipv4_mapped", None):
-            ip = ip.ipv4_mapped
-        if ip.version == 4:
-            return str(ipaddress.ip_network(f"{ip}/24", strict=False).network_address)
-        else:
-            return str(ipaddress.ip_network(f"{ip}/64", strict=False).network_address)
-    except Exception:
-        return ip_str
+        packed = _inet_pton(_AF_INET, ip_str)
+        return f"{packed[0]}.{packed[1]}.{packed[2]}.0"
+    except OSError:
+        return _ipaddress_subnet(ip_str)
 
 
 def compute_client_binding_hash(client_ip: str | None = None, user_agent: str | None = None) -> str:
@@ -183,6 +201,42 @@ def generate_challenge(
     return {"challenge": challenge, "expires_in": expires_in_sec}
 
 
+def _scan_telemetry_timestamps(
+    mm: list[Any], ks: list[Any], cl: list[Any], sc: list[Any]
+) -> tuple[float, float] | None:
+    """Return (min_t, max_t) across all event timestamps, (inf, -inf) if none, or None on invalid type."""
+    min_t = _INF
+    max_t = _NINF
+    for seq in (mm, ks, cl, sc):
+        if not seq:
+            continue
+        for e in seq:
+            if type(e) is not dict and not isinstance(e, dict):
+                continue
+            # Standard pointer points are 3-key {"x", "y", "t"} dicts; skip probing down/up/time for them.
+            fields = _T_ONLY_FIELDS if (len(e) == 3 and "t" in e and "x" in e and "y" in e) else _EVENT_TIME_FIELDS
+            for field in fields:
+                v = e.get(field)
+                if v is None:
+                    continue
+                tp = type(v)
+                if tp is float:
+                    if not (_NINF < v < _INF):
+                        return None
+                    fv = v
+                elif tp is int:
+                    fv = float(v)
+                elif isinstance(v, (int, float)) and not isinstance(v, bool) and _isfinite(v):
+                    fv = float(v)
+                else:
+                    return None
+                if fv < min_t:
+                    min_t = fv
+                if fv > max_t:
+                    max_t = fv
+    return min_t, max_t
+
+
 def verify_and_consume_token(
     token_str: str,
     client_ip: str | None = None,
@@ -197,7 +251,7 @@ def verify_and_consume_token(
         return False, "Geçersiz token boyutu (Payload too large)", {}
 
     try:
-        raw_json = base64.b64decode(token_str.encode("utf-8")).decode("utf-8")
+        raw_json = base64.b64decode(token_str).decode("utf-8")
         payload = json.loads(raw_json)
     except Exception:
         return False, "Geçersiz token formatı / Base64 hatası", {}
@@ -273,9 +327,13 @@ def verify_and_consume_token(
 
     # Telemetri tip doğrulaması nonce TÜKETİLDİKTEN sonra yapılır: bozuk gövdeli bir istek de
     # challenge'ı yakar, böylece aynı challenge ile "düzeltip tekrar dene" (Probe & Retry) olmaz.
-    if not isinstance(telemetry, dict) or any(
-        not isinstance(telemetry.get(k, []), list) for k in ("mouse_movements", "keystrokes", "clicks", "scrolls")
-    ):
+    if not isinstance(telemetry, dict):
+        return False, "Geçersiz telemetri yapısı (Malformed Telemetry)", {}
+    mm = telemetry.get("mouse_movements", _EMPTY_LIST)
+    ks = telemetry.get("keystrokes", _EMPTY_LIST)
+    cl = telemetry.get("clicks", _EMPTY_LIST)
+    sc = telemetry.get("scrolls", _EMPTY_LIST)
+    if not (isinstance(mm, list) and isinstance(ks, list) and isinstance(cl, list) and isinstance(sc, list)):
         return False, "Geçersiz telemetri yapısı (Malformed Telemetry)", {}
 
     now_ms = int(time.time() * 1000)
@@ -292,48 +350,23 @@ def verify_and_consume_token(
         return False, f"Zaman manipülasyonu (Humanly Impossible Speed): elapsed={elapsed_sec:.2f}s", {}
 
     # 4. Time Travel & Telemetri Tazelik Kontrolü (Stale & Time Travel Bypass Koruması)
-    elapsed_time = elapsed_sec
-    events = (
-        telemetry.get("mouse_movements", [])
-        + telemetry.get("keystrokes", [])
-        + telemetry.get("clicks", [])
-        + telemetry.get("scrolls", [])
-    )
-    if events:
-        timestamps: list[float] = []
-        for e in events:
-            if isinstance(e, dict):
-                # The feature extractors (features.py, lib.rs) read "t", "down", "up" and "time"; every one of
-                # them must satisfy the freshness window, otherwise events carrying only "down"/"up" would
-                # skip the check. bool is an int subclass in Python and is never a valid timestamp.
-                for field in _EVENT_TIME_FIELDS:
-                    t_val = e.get(field)
-                    if t_val is None:
-                        continue
-                    if (
-                        isinstance(t_val, (int, float))
-                        and not isinstance(t_val, bool)
-                        and not math.isnan(t_val)
-                        and not math.isinf(t_val)
-                    ):
-                        timestamps.append(float(t_val))
-                    else:
-                        return (
-                            False,
-                            "Zaman yolculuğu kontrolü hatası: Geçersiz zaman damgası veri tipi (TypeError)",
-                            {},
-                        )
-
-        if timestamps:
-            min_t = min(timestamps)
-            max_t = max(timestamps)
+    if mm or ks or cl or sc:
+        ts_range = _scan_telemetry_timestamps(mm, ks, cl, sc)
+        if ts_range is None:
+            return (
+                False,
+                "Zaman yolculuğu kontrolü hatası: Geçersiz zaman damgası veri tipi (TypeError)",
+                {},
+            )
+        min_t, max_t = ts_range
+        if min_t <= max_t:
             telemetry_duration_sec = (max_t - min_t) / 1000.0
 
             # A. Telemetri Süre Uyuşmazlığı (Time Travel Bot)
-            if min_elapsed > 0 and telemetry_duration_sec > elapsed_time + 0.5:
+            if min_elapsed > 0 and telemetry_duration_sec > elapsed_sec + 0.5:
                 return (
                     False,
-                    f"Zaman yolculuğu tespit edildi (Time Travel Bot): Telemetri {telemetry_duration_sec:.1f}s sürüyor ancak token {elapsed_time:.1f}s önce alındı!",
+                    f"Zaman yolculuğu tespit edildi (Time Travel Bot): Telemetri {telemetry_duration_sec:.1f}s sürüyor ancak token {elapsed_sec:.1f}s önce alındı!",
                     {},
                 )
 

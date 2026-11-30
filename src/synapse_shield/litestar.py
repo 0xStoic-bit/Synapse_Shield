@@ -34,36 +34,54 @@ except ImportError:
             self.headers = headers
             self.extra = extra
 
-    class PermissionDeniedException(Exception):
-        def __init__(self, detail: Any = None, *args: Any, **kwargs: Any) -> None:
-            super().__init__(detail, *args)
-            self.detail = detail
+    class PermissionDeniedException(HTTPException):
+        def __init__(self, detail: Any = None, *args: Any, status_code: int = 403, **kwargs: Any) -> None:
+            super().__init__(detail, *args, status_code=status_code, **kwargs)
 
 
-class SynapseChallengeException(HTTPException):
+class SynapseDecisionException(HTTPException):
+    """Raised by synapse_guard for non-allowed security decisions (403, 503, etc.)."""
+
+    def __init__(
+        self,
+        detail: dict[str, Any],
+        status_code: int = 403,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(detail=detail, status_code=status_code, headers=headers, extra=detail)
+
+
+class SynapseChallengeException(SynapseDecisionException):
     """Raised by synapse_guard when a Proof-of-Work challenge is required."""
 
     def __init__(self, detail: dict[str, Any], headers: dict[str, str] | None = None) -> None:
-        super().__init__(detail=detail, status_code=429, headers=headers, extra=detail)
+        super().__init__(detail=detail, status_code=429, headers=headers)
 
 
-def synapse_challenge_exception_handler(request: Any, exc: SynapseChallengeException) -> Any:
-    """Litestar exception handler returning the top-level challenge JSON body.
+class SynapseDeniedException(SynapseDecisionException, PermissionDeniedException):
+    """Raised by synapse_guard for 403 rejections while preserving PermissionDeniedException."""
+
+    def __init__(self, detail: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+        super().__init__(detail=detail, status_code=403, headers=headers)
+
+
+def synapse_challenge_exception_handler(request: Any, exc: SynapseDecisionException) -> Any:
+    """Litestar exception handler returning the top-level Synapse decision JSON body.
 
     Register in `Litestar(exception_handlers=SYNAPSE_EXCEPTION_HANDLERS)` to ensure
-    guard 429 challenge responses match the top-level shape of middleware adapters.
+    guard 403, 429, and 503 responses match the top-level shape of middleware adapters.
     """
     from litestar.response import Response
-    from litestar.status_codes import HTTP_429_TOO_MANY_REQUESTS
 
     return Response(
         content=exc.detail if isinstance(exc.detail, dict) else (exc.extra or {}),
-        status_code=HTTP_429_TOO_MANY_REQUESTS,
+        status_code=exc.status_code,
         headers=exc.headers,
     )
 
 
 SYNAPSE_EXCEPTION_HANDLERS: dict[type[Exception], Any] = {
+    SynapseDecisionException: synapse_challenge_exception_handler,
     SynapseChallengeException: synapse_challenge_exception_handler,
 }
 
@@ -147,7 +165,15 @@ def synapse_guard(
                 raise SynapseChallengeException(
                     detail=decision.to_dict(), headers=decision.headers
                 )
-            raise PermissionDeniedException(detail=decision.to_dict())
+            if decision.status_code == 403:
+                raise SynapseDeniedException(
+                    detail=decision.to_dict(), headers=decision.headers
+                )
+            raise SynapseDecisionException(
+                detail=decision.to_dict(),
+                status_code=decision.status_code,
+                headers=decision.headers,
+            )
 
         # Attach telemetry to connection state for downstream route access
         connection.state.synapse_telemetry = decision.telemetry

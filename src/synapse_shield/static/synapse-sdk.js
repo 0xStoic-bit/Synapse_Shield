@@ -1,5 +1,5 @@
 /**
- * Synapse Shield SDK v0.12.1 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
+ * Synapse Shield SDK v0.12.2 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
  * Next-Gen Open-Source Behavioral Biometrics & Bot Mitigation Engine (Desktop + Mobile SDK v2.0)
  */
 
@@ -627,6 +627,7 @@
         payload.pow_salt = powData.salt;
       }
 
+      let isOutage = false;
       try {
         const response = await fetch(url, {
           method: "POST",
@@ -634,7 +635,13 @@
           body: JSON.stringify(payload),
         });
 
+        isOutage = response.status === 503;
         const data = await response.json();
+
+        if (isOutage) {
+          await this.refreshChallenge();
+          return data;
+        }
 
         // Handle Token Expiration transparent retry (Masum yavaş kullanıcı koruması - capped at 1 retry)
         if ((data.code === "EXPIRED" || data.status === "token_expired") && !retryWithPoW && !_retried) {
@@ -676,7 +683,9 @@
         this.refreshChallenge();
         return data;
       } catch (error) {
-        this.reset();
+        if (!isOutage) {
+          this.reset();
+        }
         this.refreshChallenge();
         throw error;
       }
@@ -723,8 +732,10 @@
           ? new Headers(fetchInit.headers)
           : (typeof input === "object" && input && input.headers ? new Headers(input.headers) : new Headers());
 
+        let tokenAttached = false;
         try {
           const token = await this.getToken();
+          tokenAttached = true;
           if (!headers.has("X-Synapse-Token")) {
             headers.set("X-Synapse-Token", token);
           }
@@ -739,6 +750,15 @@
         }
 
         const response = await originalFetch(input, fetchInit);
+
+        if (response.status === 503) {
+          if (this._refreshPromise) {
+            await this._refreshPromise;
+          } else if (!tokenAttached && !this.currentChallenge) {
+            await this.refreshChallenge();
+          }
+          return response;
+        }
 
         if (response.status !== 429) {
           if (response.ok) {
@@ -795,6 +815,13 @@
         const retryInit = { ...fetchInit, headers: retryHeaders };
         const retryResponse = await originalFetch(input, retryInit);
 
+        if (retryResponse.status === 503) {
+          if (this._refreshPromise) {
+            await this._refreshPromise;
+          }
+          return retryResponse;
+        }
+
         if (retryResponse.ok) {
           this.reset();
           this.refreshChallenge();
@@ -819,6 +846,7 @@
           config._synapseProtected = true;
           try {
             const token = await this.getToken();
+            config._synapseTokenAttached = true;
             config.headers = config.headers || {};
             if (typeof config.headers.set === "function") {
               config.headers.set("X-Synapse-Token", token);
@@ -891,6 +919,19 @@
 
       axiosInstance.interceptors.response.use(
         async (response) => {
+          if (response.status === 503) {
+            if (this._refreshPromise) {
+              await this._refreshPromise;
+            } else if (
+              response.config &&
+              response.config._synapseProtected &&
+              !response.config._synapseTokenAttached &&
+              !this.currentChallenge
+            ) {
+              await this.refreshChallenge();
+            }
+            return response;
+          }
           if (response.status === 429) {
             const retried = await handle429Retry(response.status, response.data, response.config);
             if (retried) return retried;
@@ -902,6 +943,15 @@
           return response;
         },
         async (error) => {
+          if (error && error.response && error.response.status === 503) {
+            const config = error.config || error.response.config;
+            if (this._refreshPromise) {
+              await this._refreshPromise;
+            } else if (config && config._synapseProtected && !config._synapseTokenAttached && !this.currentChallenge) {
+              await this.refreshChallenge();
+            }
+            return Promise.reject(error);
+          }
           if (error && error.response && error.response.status === 429) {
             const config = error.config || error.response.config;
             const retried = await handle429Retry(error.response.status, error.response.data, config);

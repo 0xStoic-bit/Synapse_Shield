@@ -8,6 +8,8 @@ A panic never takes the worker down: release builds use `panic = "unwind"`, the 
 
 ## Build
 
+`Cargo.lock` is committed and CI builds with `--locked`, so release wheels use exactly the locked dependency versions.
+
 The crate uses PyO3 0.30 with `abi3-py310`: one compiled module per platform runs on every CPython ≥ 3.10.
 
 ```bash
@@ -36,5 +38,6 @@ On Windows, point `PYO3_PYTHON` at the official CPython interpreter. An MSYS2 / 
 | `src/kinematics.rs` | Feature extraction from mouse / touch telemetry |
 | `src/curvature.rs` | SIMD differential curvature |
 | `src/keystrokes.rs` | Dwell / flight timing, IME handling, digraph entropy |
-| `src/nonce_cache.rs` | In-memory nonce and IP-ban cache (L1 in front of SQLite / Redis) |
+| `src/nonce_cache.rs` | In-memory nonce and IP-ban cache (L1 in front of SQLite / Redis); a full ban table no longer scans itself on every new ban |
+| `src/hashing.rs` | Trajectory shape SimHash and keyed replay fingerprint, bit-identical to the Python reference (`tests/test_v0122_hash_parity.py`); SHA-256 / HMAC from the RustCrypto `sha2` / `hmac` crates |
 | `benches/curvature_bench.rs` | Criterion benchmark for the curvature kernel (`cargo bench`) |

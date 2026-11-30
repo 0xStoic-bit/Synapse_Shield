@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from ._native import NATIVE_ERRORS
+from ._native import NATIVE_ERRORS, record_native_fallback
 
 try:
     from . import synapse_core_rs
@@ -298,6 +298,7 @@ class SQLiteStorageBackend(StorageBackend):
                     synapse_core_rs.hydrate_bans_rs(active_bans)
                     logger.debug("Hydrated %d active IP bans into Rust L1 cache", len(active_bans))
         except NATIVE_ERRORS as e:
+            record_native_fallback("hydrate_bans")
             logger.warning("Failed to hydrate IP bans from SQLite to Rust L1: %s", e)
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -406,10 +407,13 @@ class SQLiteStorageBackend(StorageBackend):
             for k in oldest_keys:
                 del self._unavailable_nonces[k]
 
-    def _cleanup_expired_nonces(self):
-        now = time.time()
-        with self._lock:
-            self._prune_unavailable_nonces(now)
+    def _cleanup_expired_nonces(self, now: float | None = None):
+        if now is None:
+            now = time.time()
+        if self._unavailable_nonces:
+            with self._lock:
+                if self._unavailable_nonces:
+                    self._prune_unavailable_nonces(now)
         if now - getattr(self, "_last_nonce_cleanup", 0.0) < 60.0:
             return
         self._last_nonce_cleanup = now
@@ -425,10 +429,11 @@ class SQLiteStorageBackend(StorageBackend):
         # If so, Rust/Python L1 cache might have marked it, so we bypass L1 fast-reject.
         now = time.time()
         was_unavailable = False
-        with self._lock:
-            exp = self._unavailable_nonces.pop(nonce, None)
-            if exp is not None and exp > now:
-                was_unavailable = True
+        if self._unavailable_nonces:
+            with self._lock:
+                exp = self._unavailable_nonces.pop(nonce, None)
+                if exp is not None and exp > now:
+                    was_unavailable = True
 
         # L1 Accelerated: Check local worker's Rust cache first. If L1 already saw it,
         # never trust L1 alone: confirm against SQLite so an evicted _unavailable_nonces
@@ -439,10 +444,11 @@ class SQLiteStorageBackend(StorageBackend):
                 if not bool(synapse_core_rs.consume_nonce_rs(nonce)):
                     l1_seen = True
             except NATIVE_ERRORS as e:
+                record_native_fallback("consume_nonce")
                 logger.warning("Rust consume_nonce_rs failed (%s), falling back to SQLite", e)
 
         # Write-through to SQLite disk to prevent multi-worker (split-brain) Replay Attacks
-        self._cleanup_expired_nonces()
+        self._cleanup_expired_nonces(now)
         now_sec = int(now)
         try:
             with self._get_connection() as conn:
@@ -481,6 +487,7 @@ class SQLiteStorageBackend(StorageBackend):
                 if bool(synapse_core_rs.is_ip_banned_rs(ip)):
                     return True
             except NATIVE_ERRORS as e:
+                record_native_fallback("is_ip_banned")
                 logger.warning("Rust is_ip_banned_rs failed (%s), falling back to SQLite", e)
 
         # L1 Fast Negative/Positive Cache (İkincil disk okumalarını önler)
@@ -511,6 +518,7 @@ class SQLiteStorageBackend(StorageBackend):
                             try:
                                 synapse_core_rs.ban_ip_rs(ip, remaining)
                             except NATIVE_ERRORS as e:
+                                record_native_fallback("hydrate_ban_ip")
                                 logger.warning("Rust ban_ip_rs hydration error: %s", e)
                         with self._lock:
                             self._ip_ban_cache[ip] = (True, now + remaining)
@@ -539,6 +547,7 @@ class SQLiteStorageBackend(StorageBackend):
             try:
                 synapse_core_rs.ban_ip_rs(ip, duration_sec)
             except NATIVE_ERRORS as e:
+                record_native_fallback("ban_ip")
                 logger.warning("Rust ban_ip_rs error: %s", e)
 
         # 2. Persist to SQLite for restart survival
@@ -565,6 +574,7 @@ class SQLiteStorageBackend(StorageBackend):
             try:
                 synapse_core_rs.unban_ip_rs(ip)
             except NATIVE_ERRORS as e:
+                record_native_fallback("unban_ip")
                 logger.warning("Rust unban_ip_rs error: %s", e)
 
         # 2. Remove from SQLite
@@ -727,10 +737,13 @@ class SQLiteStorageBackend(StorageBackend):
             with self._get_connection() as conn:
                 if purge_all:
                     conn.execute("DELETE FROM trajectory_fps WHERE expires_at < ?", (now,))
-                # An expired row for this fp is a first sighting again.
-                conn.execute("DELETE FROM trajectory_fps WHERE fp = ? AND expires_at < ?", (fp, now))
+                # Single-statement upsert: inserts new fp or overwrites expired row atomically;
+                # active (unexpired) rows skip the DO UPDATE clause so rowcount == 0.
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO trajectory_fps (fp, expires_at) VALUES (?, ?)", (fp, now + ttl_sec)
+                    "INSERT INTO trajectory_fps (fp, expires_at) VALUES (?, ?) "
+                    "ON CONFLICT(fp) DO UPDATE SET expires_at = excluded.expires_at "
+                    "WHERE trajectory_fps.expires_at < ?",
+                    (fp, now + ttl_sec, now),
                 )
                 conn.commit()
                 return cur.rowcount == 1
@@ -744,6 +757,7 @@ class SQLiteStorageBackend(StorageBackend):
             try:
                 synapse_core_rs.clear_state_engine_rs()
             except NATIVE_ERRORS as e:
+                record_native_fallback("clear_state")
                 logger.warning("Rust clear_state_engine_rs error: %s", e)
 
         try:
@@ -810,18 +824,21 @@ class SQLiteStorageBackend(StorageBackend):
                 q.popleft()
 
         # 2. Write-through to SQLite disk
+        purge_expired = now - getattr(self, "_last_session_telemetry_purge", 0.0) >= 60.0
+        if purge_expired:
+            self._last_session_telemetry_purge = now
         try:
             data_str = json.dumps(metrics)
             with self._get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(
+                conn.execute(
                     "INSERT INTO session_telemetry (session_id, timestamp, data_json) VALUES (?, ?, ?)",
                     (session_id, now, data_str),
                 )
-                cursor.execute(
-                    "DELETE FROM session_telemetry WHERE session_id = ? AND timestamp < ?",
-                    (session_id, now - window_sec),
-                )
+                if purge_expired:
+                    conn.execute(
+                        "DELETE FROM session_telemetry WHERE timestamp < ?",
+                        (now - max(window_sec, 300),),
+                    )
                 conn.commit()
         except Exception as e:
             logger.error(f"SQLite record_session_telemetry error: {e}")

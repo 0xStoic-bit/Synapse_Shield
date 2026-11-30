@@ -1,0 +1,37 @@
+# Prometheus recording rules for Synapse Shield latency budget and operational health (load with rule_files:).
+groups:
+  - name: synapse-operational-health
+    rules:
+      - record: synapse:request_duration_under_1ms:ratio
+        expr: |
+          sum(rate(synapse_request_duration_seconds_bucket{le="0.001"}[5m]))
+          /
+          sum(rate(synapse_request_duration_seconds_count[5m]))
+
+      - record: synapse:request_duration_p50:seconds
+        expr: |
+          histogram_quantile(0.50, sum by (le) (rate(synapse_request_duration_seconds_bucket[5m])))
+
+      - record: synapse:request_duration_p95:seconds
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(synapse_request_duration_seconds_bucket[5m])))
+
+      - record: synapse:analyze_behavior_latency_p50:seconds
+        expr: |
+          histogram_quantile(0.50, sum by (le) (rate(synapse_inference_latency_seconds_bucket[5m])))
+
+      - record: synapse:analyze_behavior_latency_p95:seconds
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(synapse_inference_latency_seconds_bucket[5m])))
+
+      - record: synapse:nonce_store_unavailable:rate5m
+        expr: |
+          sum by (path) (rate(synapse_nonce_store_unavailable_total[5m]))
+
+      - record: synapse:native_fallback:rate5m
+        expr: |
+          sum by (site) (rate(synapse_native_fallback_total[5m]))
+
+      - record: synapse:proxy_config_warnings:rate5m
+        expr: |
+          sum by (kind) (rate(synapse_proxy_config_warnings_total[5m]))

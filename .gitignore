@@ -12,6 +12,7 @@ build/
 target/
 **/target/
 Cargo.lock
+!crates/synapse_core_rs/Cargo.lock
 *.pdb
 *.pyd
 *.so

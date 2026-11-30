@@ -1,20 +1,25 @@
 {
   "name": "synapse-shield-react",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "description": "React and Next.js integration for Synapse Shield Behavioral Biometrics",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
   "files": [
     "dist",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/0xStoic-bit/Synapse_Shield.git",
+    "url": "git+https://github.com/0xStoic-bit/Synapse_Shield.git",
     "directory": "synapse-shield-react"
   },
   "bugs": {

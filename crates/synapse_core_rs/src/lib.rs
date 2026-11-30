@@ -1,7 +1,8 @@
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 
 pub mod curvature;
+pub mod hashing;
 pub mod keystrokes;
 mod kinematics;
 mod nonce_cache;
@@ -544,7 +545,7 @@ fn is_rust_core_active() -> bool {
 
 #[pyfunction]
 fn get_core_version() -> &'static str {
-    "0.12.1-native-rust"
+    "0.12.2-native-rust"
 }
 
 #[pyfunction]
@@ -777,6 +778,23 @@ fn _panic_for_tests_rs() {
     panic!("synapse test panic");
 }
 
+#[pyfunction]
+fn trajectory_shape_hash_rs(
+    py: Python<'_>,
+    telemetry: &Bound<'_, PyAny>,
+    planes_bytes: &Bound<'_, PyBytes>,
+) -> PyResult<Option<String>> {
+    hashing::trajectory_shape_hash_impl(py, telemetry, planes_bytes)
+}
+
+#[pyfunction]
+fn trajectory_fingerprint_rs(
+    telemetry: &Bound<'_, PyAny>,
+    secret_key: &Bound<'_, PyBytes>,
+) -> PyResult<Option<String>> {
+    hashing::trajectory_fingerprint_impl(telemetry, secret_key)
+}
+
 #[pymodule]
 fn synapse_core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PanicException", m.py().get_type::<pyo3::panic::PanicException>())?;
@@ -786,6 +804,8 @@ fn synapse_core_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(evaluate_curvature_naturalness_rs, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_curvature_zerocopy_rs, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_keystroke_dynamics_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(trajectory_shape_hash_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(trajectory_fingerprint_rs, m)?)?;
     m.add_function(wrap_pyfunction!(consume_nonce_rs, m)?)?;
     m.add_function(wrap_pyfunction!(is_ip_banned_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ban_ip_rs, m)?)?;

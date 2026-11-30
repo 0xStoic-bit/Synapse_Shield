@@ -45,3 +45,13 @@ if _panic_cls is None or not (isinstance(_panic_cls, type) and issubclass(_panic
 
 PanicException: Type[BaseException] = _panic_cls
 NATIVE_ERRORS: Tuple[Type[BaseException], ...] = (Exception, PanicException)
+
+
+def record_native_fallback(site: str) -> None:
+    """Increment the native fallback Prometheus counter when metrics are enabled."""
+    try:
+        from . import metrics
+    except ImportError:
+        return
+    if metrics.METRICS_ENABLED and metrics.synapse_native_fallback_total is not None:
+        metrics.synapse_native_fallback_total.labels(site=site).inc()

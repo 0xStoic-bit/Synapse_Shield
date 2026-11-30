@@ -186,6 +186,7 @@ export function useSynapseShield() {
   const [isSolvingPow, setIsSolvingPow] = useState(false);
   const mountedRef = useRef(true);
   const challengeFetchedAt = useRef(0);
+  const refreshPromiseRef = useRef<Promise<string | null> | null>(null);
 
   const fetchChallenge = useCallback(async (): Promise<string | null> => {
     try {
@@ -201,13 +202,22 @@ export function useSynapseShield() {
   }, []);
 
   const refreshChallenge = useCallback(async (): Promise<string | null> => {
-    const challenge = await fetchChallenge();
-    if (challenge) {
-      challengeRef.current = challenge;
-      challengeFetchedAt.current = Date.now();
-      if (mountedRef.current) setCurrentChallenge(challenge);
-    }
-    return challenge;
+    if (refreshPromiseRef.current) return refreshPromiseRef.current;
+    const promise = (async () => {
+      try {
+        const challenge = await fetchChallenge();
+        if (challenge) {
+          challengeRef.current = challenge;
+          challengeFetchedAt.current = Date.now();
+          if (mountedRef.current) setCurrentChallenge(challenge);
+        }
+        return challenge;
+      } finally {
+        refreshPromiseRef.current = null;
+      }
+    })();
+    refreshPromiseRef.current = promise;
+    return promise;
   }, [fetchChallenge]);
 
   useEffect(() => {
@@ -567,7 +577,13 @@ export function useSynapseShield() {
     const age = Date.now() - challengeFetchedAt.current;
     if (challengeRef.current && age < MIN_CHALLENGE_AGE_MS) await sleep(MIN_CHALLENGE_AGE_MS - age);
 
+    const hadChallenge = Boolean(challengeRef.current);
     const first = await send(getProtectedPayload());
+    if (first.status === 503) {
+      if (refreshPromiseRef.current) await refreshPromiseRef.current;
+      else if (!hadChallenge && !challengeRef.current) await refreshChallenge();
+      return first;
+    }
     if (first.status !== 429) {
       reset();
       return first;
@@ -606,6 +622,10 @@ export function useSynapseShield() {
     challengeFetchedAt.current = freshAt;
 
     const second = await send(getProtectedPayload(solution));
+    if (second.status === 503) {
+      if (refreshPromiseRef.current) await refreshPromiseRef.current;
+      return second;
+    }
     reset();
     return second;
   }, [fetchChallenge, refreshChallenge, getProtectedPayload, reset, solvePow]);

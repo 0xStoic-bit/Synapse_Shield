@@ -87,13 +87,16 @@ from synapse_shield.litestar import (
 async def checkout(data: dict) -> dict:
     return {"status": "success"}
 
-# Register SYNAPSE_EXCEPTION_HANDLERS for top-level 429 challenge response parity with middleware
+# Register SYNAPSE_EXCEPTION_HANDLERS so guard responses (403 / 429 / 503) have the same
+# top-level JSON body as the middleware and the other adapters
 app = Litestar(
     route_handlers=[checkout],
     exception_handlers=SYNAPSE_EXCEPTION_HANDLERS,
     middleware=[LitestarSynapseMiddleware(protected_paths=["/api/auth"], max_risk_score=50.0)],
 )
 ```
+
+The guard raises `SynapseDeniedException` for 403 (a subclass of Litestar's `PermissionDeniedException`, so existing handlers for it keep working), `SynapseChallengeException` for the 429 proof-of-work challenge, and `SynapseDecisionException` for other statuses such as `503 NONCE_STORE_UNAVAILABLE` with `Retry-After: 1`. Before v0.12.2 the guard turned a 503 into a 403.
 
 ### Sanic
 

@@ -4,6 +4,7 @@ Sıfır Bağımlılık (Zero-Dependency) prensibiyle 1D-CNN + Late Fusion
 yapay zeka modelini çalıştırır. PyTorch veya TensorFlow gerektirmez.
 """
 
+import itertools
 import logging
 import os
 
@@ -94,13 +95,32 @@ class SynapseHybridModel:
             self.fc2_b = np.array(data["fc2_b"])  # shape: (1,)
 
             # Vektörel matris çarpımı için düzleştirilmiş ağırlıklar (5x+ hızlanma)
-            self.conv_w_flat = self.conv_w.reshape(16, 15)  # shape: (16, 15)
-            self.conv_b_col = self.conv_b[:, None]  # shape: (16, 1)
+            self.conv_w_flat = np.ascontiguousarray(self.conv_w.reshape(16, 15), dtype=np.float32)  # shape: (16, 15)
+            self.conv_b_col = np.ascontiguousarray(self.conv_b[:, None], dtype=np.float32)  # shape: (16, 1)
+            self._fc1_w = np.ascontiguousarray(self.fc1_w, dtype=np.float32)
+            self._fc1_b = np.ascontiguousarray(self.fc1_b, dtype=np.float32)
+            self._fc2_w_1d = np.ascontiguousarray(self.fc2_w.ravel(), dtype=np.float32)
+            self._fc2_b_scalar = np.float32(self.fc2_b.ravel()[0])
 
     def predict(self, mouse_tensor, static_vector) -> float:
         """Karara giren CNN olasılığı: ``enforce`` modunda ham olasılık, ``shadow`` modunda 0.0."""
         prob = self.predict_raw(mouse_tensor, static_vector)
         return prob if self.cnn_mode == "enforce" else 0.0
+
+    @staticmethod
+    def _coerce_mouse_array(mouse_tensor) -> np.ndarray:
+        if isinstance(mouse_tensor, list) and len(mouse_tensor) == 60:
+            row0 = mouse_tensor[0]
+            if isinstance(row0, list) and len(row0) == 5 and all(isinstance(r, list) and len(r) == 5 for r in mouse_tensor):
+                return np.fromiter(
+                    itertools.chain.from_iterable(mouse_tensor),
+                    dtype=np.float64,
+                    count=300,
+                ).reshape(60, 5)
+        mouse = np.asarray(mouse_tensor, dtype=np.float64)
+        if mouse.ndim == 3 and mouse.shape[0] == 1:
+            mouse = mouse[0]
+        return mouse
 
     def predict_raw(self, mouse_tensor, static_vector) -> float:
         """
@@ -108,50 +128,47 @@ class SynapseHybridModel:
         mouse_tensor: list of lists (60x5) or np.ndarray
         static_vector: list (8) or np.ndarray
         """
-        with np.errstate(all="ignore"):
-            mouse = np.asarray(mouse_tensor, dtype=np.float64)
-            if mouse.ndim == 3 and mouse.shape[0] == 1:
-                mouse = mouse[0]
-            invalid_mouse = ~np.isfinite(mouse) | (np.abs(mouse) > 1e7)
-            if np.any(invalid_mouse):
-                mouse = np.where(invalid_mouse, 0.0, mouse)
-            # (60, 5) olan matrisi (5, 60) şekline getir (PyTorch uyumlu)
-            mouse = mouse.astype(np.float32).T
+        mouse = self._coerce_mouse_array(mouse_tensor)
+        valid_mouse = (mouse >= -1e7) & (mouse <= 1e7)
+        if not valid_mouse.all():
+            mouse = np.where(valid_mouse, mouse, 0.0)
+        m_t = mouse.astype(np.float32).T  # (5, 60)
 
-            static = np.asarray(static_vector, dtype=np.float64).ravel()
-            invalid_static = ~np.isfinite(static) | (np.abs(static) > 1e7)
-            if np.any(invalid_static):
-                static = np.where(invalid_static, 0.0, static)
-            static = static.astype(np.float32)
+        static = np.asarray(static_vector, dtype=np.float64).ravel()
+        valid_static = (static >= -1e7) & (static <= 1e7)
+        if not valid_static.all():
+            static = np.where(valid_static, static, 0.0)
+        s32 = static.astype(np.float32)
 
-            # 1. 1D Convolution (Vektörel Sliding Window & BLAS Matris Çarpımı)
-            # Input: (5, 60), Output: (16, 60)
-            padded_mouse = np.pad(mouse, ((0, 0), (1, 1)), mode="constant", constant_values=0.0)
-            windows = np.lib.stride_tricks.sliding_window_view(padded_mouse, window_shape=3, axis=1)  # (5, 60, 3)
-            windows_flat = windows.transpose(1, 0, 2).reshape(60, 15)  # (60, 15)
-            c_out = np.dot(self.conv_w_flat, windows_flat.T) + self.conv_b_col
+        # 1. 1D Convolution (direct shifted window fill in (c, k) order, no np.pad/sliding_window_view)
+        n_steps = m_t.shape[1]
+        wf_t = np.empty((5, 3, n_steps), dtype=np.float32)
+        wf_t[:, 0, 0] = 0.0
+        wf_t[:, 0, 1:] = m_t[:, :-1]
+        wf_t[:, 1, :] = m_t
+        wf_t[:, 2, :-1] = m_t[:, 1:]
+        wf_t[:, 2, -1] = 0.0
 
-            # 2. ReLU
-            c_out = np.maximum(0, c_out)
+        c_out = np.dot(self.conv_w_flat, wf_t.reshape(15, n_steps))
+        c_out += self.conv_b_col
 
-            # 3. Global Max Pooling 1D (AdaptiveMaxPool1d(1))
-            # Input: (16, 60) -> Output: (16,)
-            pool_out = np.max(c_out, axis=1)
+        # 2. ReLU (in-place)
+        np.maximum(c_out, 0.0, out=c_out)
 
-            # 4. Late Fusion (Concat)
-            # Output: (16 + 8) = (24,)
-            merged = np.concatenate((pool_out, static))
+        # 3. Global Max Pooling 1D + 4. Late Fusion (Concat into pre-sized 24-vec)
+        merged = np.empty(24, dtype=np.float32)
+        np.max(c_out, axis=1, out=merged[:16])
+        merged[16:] = s32
 
-            # 5. Fully Connected 1
-            x = np.dot(merged, self.fc1_w) + self.fc1_b
-            x = np.maximum(0, x)  # ReLU
+        # 5. Fully Connected 1 + ReLU
+        x = np.dot(merged, self._fc1_w)
+        x += self._fc1_b
+        np.maximum(x, 0.0, out=x)
 
-            # 6. Fully Connected 2
-            x = np.dot(x, self.fc2_w) + self.fc2_b
-
-            # 7. Sigmoid
-            # Sayısal stabilite için float32 uyumlu clip (-50, 50)
-            x = np.clip(x, -50.0, 50.0)
-            prob = 1.0 / (1.0 + np.exp(-x[0]))
-
-            return float(prob)
+        # 6. Fully Connected 2 + 7. Sigmoid
+        logit = np.float32(np.dot(x, self._fc2_w_1d) + self._fc2_b_scalar)
+        if logit > 50.0:
+            logit = np.float32(50.0)
+        elif logit < -50.0:
+            logit = np.float32(-50.0)
+        return float(1.0 / (1.0 + np.exp(-logit)))

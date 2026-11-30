@@ -1,5 +1,5 @@
 import { defineComponent, h } from 'vue';
-import { useSynapseShield } from './useSynapseShield';
+import { useSynapseShield } from './useSynapseShield.js';
 
 export const SynapseProtect = defineComponent({
   name: 'SynapseProtect',

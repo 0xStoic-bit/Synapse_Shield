@@ -40,6 +40,18 @@ def evaluate_keystroke_dynamics_rs(keystrokes: list[dict[str, Any]]) -> dict[str
     """
     ...
 
+def trajectory_shape_hash_rs(telemetry: Any, planes_bytes: bytes) -> str | None:
+    """
+    Compute scale-invariant 64-bit trajectory shape SimHash (16 hex chars) in Rust.
+    """
+    ...
+
+def trajectory_fingerprint_rs(telemetry: Any, secret_key: bytes) -> str | None:
+    """
+    Compute keyed HMAC-SHA256 trajectory replay fingerprint ("t_" + 16 hex) in Rust.
+    """
+    ...
+
 def consume_nonce_rs(nonce: str) -> bool:
     """
     Record and consume a cryptographic nonce in the rotating Two-Bucket O(1) cache.

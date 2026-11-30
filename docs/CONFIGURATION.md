@@ -95,7 +95,19 @@ What is processed, stored and for how long: [Privacy notes for operators](PRIVAC
 export PROMETHEUS_MULTIPROC_DIR=/tmp/synapse_metrics
 ```
 
-Ready-made Grafana dashboard and alert rules: [`deploy/monitoring/`](../deploy/monitoring/README.md).
+Operational metrics (labels never contain an IP, user agent or token):
+
+| Metric | What it measures |
+| :--- | :--- |
+| `synapse_request_duration_seconds` | Histogram of the whole decision per request (token check, nonce, scoring, fingerprint, storage writes), every outcome including early 403 / 429 / 503 returns. Use this one for the < 1 ms budget. |
+| `synapse_inference_latency_seconds` | Histogram of `analyze_behavior` only (behavioural scoring). |
+| `synapse_nonce_store_unavailable_total{path}` | 503 `NONCE_STORE_UNAVAILABLE` responses, `path` = `token` or `pow`. |
+| `synapse_native_fallback_total{site}` | Calls where the native Rust core raised or panicked and the request fell back to Python / the database. Should stay at 0. |
+| `synapse_proxy_config_warnings_total{kind}` | Reverse-proxy setup warnings: `unknown_header` (invalid `SYNAPSE_PROXY_HEADER`) or `cloudflare_hint` (`CF-Connecting-IP` present while another header is configured). |
+
+Both histograms have sub-millisecond buckets (100 µs to 5 ms, then 10 ms to 1 s); the buckets used before v0.12.2 are kept, so existing queries still work.
+
+Ready-made Grafana dashboards, alert rules and recording rules (share of requests under 1 ms, p50 / p95, outage and fallback rates): [`deploy/monitoring/`](../deploy/monitoring/README.md).
 
 ## Telegram and Discord alerts
 

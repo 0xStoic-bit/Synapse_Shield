@@ -2,13 +2,43 @@
 Synapse Shield - Core Behavioral Decision Engine v0.10.0 (Anti-Bezier & Mobile SDK v2.0 Hardened)
 """
 
+from functools import lru_cache
 import hashlib
+import logging
 import math
 from typing import Any
 
+from ._native import NATIVE_ERRORS, record_native_fallback
 from .features import SUPERHUMAN_FLIGHT_MAX_VAR, MultimodalTokenizer, extract_features
 from .models import SynapseHybridModel
 from .tokens import SECRET_KEY
+
+_engine_logger = logging.getLogger(__name__)
+
+try:
+    from . import synapse_core_rs
+
+    HAS_RUST_CORE = bool(synapse_core_rs.is_rust_core_active())
+except (ImportError, AttributeError):
+    try:
+        import synapse_core_rs
+
+        HAS_RUST_CORE = bool(synapse_core_rs.is_rust_core_active())
+    except (ImportError, AttributeError):
+        synapse_core_rs = None
+        HAS_RUST_CORE = False
+
+
+@lru_cache(maxsize=64)
+def _cached_dynamic_threshold(
+    secret_key: bytes, base_value: float, key_tag: str, spread_pct: float
+) -> float:
+    """Compute Secret-Keyed Dynamic Threshold Jitter deterministically for a given key."""
+    seed_bytes = secret_key + f":threshold_jitter:{key_tag}".encode()
+    digest = hashlib.sha256(seed_bytes).digest()
+    val_int = int.from_bytes(digest[:4], "big") % 10000
+    jitter = ((val_int / 10000.0) * 2.0 - 1.0) * spread_pct
+    return base_value * (1.0 + jitter)
 
 
 def _get_dynamic_threshold(base_value: float, key_tag: str, spread_pct: float = 0.05) -> float:
@@ -18,11 +48,7 @@ def _get_dynamic_threshold(base_value: float, key_tag: str, spread_pct: float = 
     ±%spread_pct (varsayılan ±%5) aralığında gizlice kaydırarak white-box
     boundary-riding (sınırda gezinme) saldırılarını engeller.
     """
-    seed_bytes = SECRET_KEY + f":threshold_jitter:{key_tag}".encode()
-    digest = hashlib.sha256(seed_bytes).digest()
-    val_int = int.from_bytes(digest[:4], "big") % 10000
-    jitter = ((val_int / 10000.0) * 2.0 - 1.0) * spread_pct
-    return base_value * (1.0 + jitter)
+    return _cached_dynamic_threshold(SECRET_KEY, base_value, key_tag, spread_pct)
 
 
 # #39-C Oturum şekil değişmezliği: yay uzunluğuna göre 32 noktaya yeniden örneklenmiş, merkezlenmiş, RMS-ölçeklenmiş
@@ -36,10 +62,28 @@ SHAPE_HASH_MIN_POINTS = 10
 SHAPE_HASH_MIN_PATH_PX = 50.0
 SHAPE_INVARIANCE_MAX_HAMMING = 4
 _SHAPE_PLANES = None
+_SHAPE_PLANES_REF = None
+_SHAPE_PLANES_BYTES: bytes | None = None
 
 
-def trajectory_shape_hash(telemetry: Any) -> str | None:
-    """Ölçekten bağımsız 64 bit şekil SimHash'i (16 hex) ya da yetersiz/bozuk izde None."""
+def _get_shape_planes_bytes() -> bytes:
+    """Lazily initialize SimHash hyperplanes from SECRET_KEY and return contiguous little-endian f64 bytes."""
+    global _SHAPE_PLANES, _SHAPE_PLANES_REF, _SHAPE_PLANES_BYTES
+    if _SHAPE_PLANES is None:
+        import numpy as np
+
+        seed = int.from_bytes(hashlib.sha256(SECRET_KEY + b":shape_simhash").digest()[:8], "big")
+        _SHAPE_PLANES = np.random.default_rng(seed).standard_normal((64, 3 * SHAPE_HASH_POINTS))
+    if _SHAPE_PLANES_BYTES is None or _SHAPE_PLANES is not _SHAPE_PLANES_REF:
+        import numpy as np
+
+        _SHAPE_PLANES_BYTES = np.ascontiguousarray(_SHAPE_PLANES, dtype="<f8").tobytes()
+        _SHAPE_PLANES_REF = _SHAPE_PLANES
+    return _SHAPE_PLANES_BYTES
+
+
+def _trajectory_shape_hash_py(telemetry: Any) -> str | None:
+    """Pure-Python/NumPy reference and fallback for trajectory_shape_hash."""
     global _SHAPE_PLANES
     import numpy as np
 
@@ -91,6 +135,17 @@ def trajectory_shape_hash(telemetry: Any) -> str | None:
             return f"{int.from_bytes(np.packbits(bits, bitorder='little').tobytes(), 'little'):016x}"
     except Exception:
         return None
+
+
+def trajectory_shape_hash(telemetry: Any) -> str | None:
+    """Ölçekten bağımsız 64 bit şekil SimHash'i (16 hex) ya da yetersiz/bozuk izde None."""
+    if HAS_RUST_CORE and synapse_core_rs is not None:
+        try:
+            return synapse_core_rs.trajectory_shape_hash_rs(telemetry, _get_shape_planes_bytes())
+        except NATIVE_ERRORS as e:
+            record_native_fallback("trajectory_shape_hash")
+            _engine_logger.warning("[Synapse Shield] Native shape hash failed (%s), falling back to Python", e)
+    return _trajectory_shape_hash_py(telemetry)
 
 
 # --- GLOBAL WARMUP ---
@@ -199,10 +254,7 @@ def _synthetic_enter_click_ids(telemetry: Any) -> set[int]:
     clicks = telemetry.get("clicks", []) if isinstance(telemetry, dict) else []
     if not isinstance(clicks, list) or not clicks:
         return set()
-    downs = _keydown_times(telemetry)
-    out: set[int] = set()
-    if not downs:
-        return out
+    candidates: list[tuple[int, float]] = []
     for c in clicks[:100]:
         if not isinstance(c, dict) or c.get("source") == "touch":
             continue
@@ -212,9 +264,13 @@ def _synthetic_enter_click_ids(telemetry: Any) -> set[int]:
             t_c = float(c.get("t"))
         except (TypeError, ValueError):
             continue
-        if any(0.0 <= t_c - d <= SYNTHETIC_ENTER_CLICK_MAX_MS for d in downs):
-            out.add(id(c))
-    return out
+        candidates.append((id(c), t_c))
+    if not candidates:
+        return set()
+    downs = _keydown_times(telemetry)
+    if not downs:
+        return set()
+    return {cid for cid, t_c in candidates if any(0.0 <= t_c - d <= SYNTHETIC_ENTER_CLICK_MAX_MS for d in downs)}
 
 
 INPUT_EVENT_KINDS = ("autofill", "paste", "ime", "insert")
@@ -275,11 +331,18 @@ def analyze_behavior(
     # d_autofill_click botlarının tamamına bayrağı eklemekle PoW'suz ALLOW verir (core.py keyboard-only
     # challenge'ı yalnızca >= 3 tuşta zorlar). Sunucunun doğrulayamadığı, yalnızca insan lehine çalışan bir
     # bayrak karar girdisi olamaz.
-    input_counts = _input_event_counts(telemetry)
-    features["input_event_count"] = sum(input_counts.values())
-    features["autofill_seen"] = input_counts["autofill"] > 0
-    features["paste_seen"] = input_counts["paste"] > 0
-    features["insert_seen"] = input_counts["insert"] > 0
+    ev = telemetry.get("input_events") if isinstance(telemetry, dict) else None
+    if isinstance(ev, list) and ev:
+        input_counts = _input_event_counts(telemetry)
+        features["input_event_count"] = sum(input_counts.values())
+        features["autofill_seen"] = input_counts["autofill"] > 0
+        features["paste_seen"] = input_counts["paste"] > 0
+        features["insert_seen"] = input_counts["insert"] > 0
+    else:
+        features["input_event_count"] = 0
+        features["autofill_seen"] = False
+        features["paste_seen"] = False
+        features["insert_seen"] = False
 
     # 0. Dinamik IP Ceza Durumu
     if is_ip_penalized:
@@ -497,6 +560,10 @@ def analyze_behavior(
 
     # 4. Kinematik & Bézier Eğrisi Analizi
     weak_trace_gated = False
+    poly_accel_fired = False
+    harmonic_tremor_fired = False
+    curvature_fired = False
+    invariance_fired = False
     if features["mouse_points"] >= 3:
         # Erişilebilirlik modunda matematiksel katılık azaltılır (örn. Trackball kullanıcıları için)
         acc_multiplier = 0.3 if accessibility_mode else 1.0
@@ -538,6 +605,7 @@ def analyze_behavior(
         if features["total_distance"] > 30 and features["acceleration_var"] < 1.5e-5 and not is_touch:
             risk_add = 65.0 * acc_multiplier
             total_risk += risk_add
+            poly_accel_fired = True
             if features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS and features["straightness"] < SHORT_TRACE_EXACT_LINE:
                 weak_trace_risk += risk_add
             reasons.append(
@@ -572,15 +640,29 @@ def analyze_behavior(
             )
 
         # E. Deterministik Zamanlayıcı (dt_var == 0)
-        if features["mouse_points"] >= 10 and features["dt_var"] < 0.01:
-            total_risk += 35.0
+        if features["dt_var"] < 0.01 and (
+            features["mouse_points"] >= 10
+            or (not is_touch and features["mouse_points"] >= 3)
+        ):
+            if not is_touch and features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS:
+                risk_add = (45.0 if features["mouse_points"] < 10 else 35.0) * acc_multiplier
+                total_risk += risk_add
+                weak_trace_risk += risk_add
+            else:
+                total_risk += 35.0
             reasons.append("Deterministic fixed-interval timer observed (zero dt variance).")
 
         # F. FITTS KANUNU (Hedefe Yaklaşırken Yavaşlamayan Masaüstü Eğri Botları)
         # Mobilde kalıcı bir imleç yoktur; swipe/flick hareketi hedefe nişan alma değil kaydırma eylemidir.
         if kinematic_click_count > 0 and features["total_distance"] > 50 and not is_touch:
             if features["terminal_decel_ratio"] > 0.70:
-                total_risk += 45.0
+                risk_add = 45.0
+                total_risk += risk_add
+                if (
+                    features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS
+                    and features["straightness"] < SHORT_TRACE_EXACT_LINE
+                ):
+                    weak_trace_risk += risk_add
                 reasons.append(
                     f"Fitts's Law violation: Lack of terminal deceleration before click ({features['terminal_decel_ratio']:.2f})."
                 )
@@ -603,6 +685,7 @@ def analyze_behavior(
                 risk_add = 65.0 * acc_multiplier
                 total_risk += risk_add
                 weak_trace_risk += risk_add
+                harmonic_tremor_fired = True
                 reasons.append(
                     f"Synthetic harmonic oscillator tremor detected via FFT (spectral_purity: {purity:.3f}, spectral_entropy: {entropy:.3f}) [+{risk_add:.1f}]."
                 )
@@ -634,6 +717,7 @@ def analyze_behavior(
         if curvature_score >= curvature_thresh and features["total_distance"] > 30 and not is_touch:
             risk_add = 65.0 * acc_multiplier
             total_risk += risk_add
+            curvature_fired = True
             if features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS and features["straightness"] < SHORT_TRACE_EXACT_LINE:
                 weak_trace_risk += risk_add
             reasons.append(
@@ -641,17 +725,24 @@ def analyze_behavior(
             )
 
         # K. #38a Yetersiz kanıt kapısı (bkz. SHORT_TRACE_MAX_POINTS): kısa izde A + H + I tek başına BLOCK üretmez.
-        if (
-            not is_touch
-            and features["mouse_points"] < SHORT_TRACE_MAX_POINTS
-            and weak_trace_risk > SHORT_TRACE_WEAK_RISK_CAP
-        ):
-            total_risk -= weak_trace_risk - SHORT_TRACE_WEAK_RISK_CAP
-            weak_trace_gated = True
-            reasons.append(
-                f"Insufficient trajectory evidence: {features['mouse_points']}-point trace; straightness/FFT/"
-                f"sub-movement/derivative contribution capped at {SHORT_TRACE_WEAK_RISK_CAP:.1f} (gray area)."
-            )
+        if not is_touch and features["mouse_points"] < SHORT_TRACE_MAX_POINTS:
+            if weak_trace_risk > SHORT_TRACE_WEAK_RISK_CAP:
+                total_risk -= weak_trace_risk - SHORT_TRACE_WEAK_RISK_CAP
+                weak_trace_gated = True
+                reasons.append(
+                    f"Insufficient trajectory evidence: {features['mouse_points']}-point trace; straightness/FFT/"
+                    f"sub-movement/derivative contribution capped at {SHORT_TRACE_WEAK_RISK_CAP:.1f} (gray area)."
+                )
+            elif (
+                features["mouse_points"] < SHORT_TRACE_DERIVATIVE_MIN_POINTS
+                and weak_trace_risk >= 35.0
+                and 35.0 <= total_risk < 50.0
+            ):
+                weak_trace_gated = True
+                reasons.append(
+                    f"Insufficient trajectory evidence: {features['mouse_points']}-point trace; timer/Fitts "
+                    f"contribution routed to gray-area challenge."
+                )
 
     # 4.5 Tıklama – İmleç Uzamsal Hizalaması (Click-to-Cursor Spatial Check)
     # Masaüstünde son mousemove koordinatı (x_last, y_last) ile click koordinatı (x_click, y_click) aynı noktadadır (Δd < 20 px).
@@ -661,31 +752,56 @@ def analyze_behavior(
     moves = telemetry.get("mouse_movements", []) if isinstance(telemetry, dict) else []
     if isinstance(clicks, list) and isinstance(moves, list) and clicks and moves:
         try:
-            valid_clicks = [
-                c for c in clicks
-                if isinstance(c, dict) and "x" in c and "y" in c and id(c) not in synthetic_click_ids
-            ]
-            valid_moves = [m for m in moves if isinstance(m, dict) and "x" in m and "y" in m]
-            if valid_clicks and valid_moves:
-                target_click = valid_clicks[-1]
+            target_click = None
+            for c in reversed(clicks):
+                if isinstance(c, dict) and "x" in c and "y" in c and id(c) not in synthetic_click_ids:
+                    target_click = c
+                    break
+            if target_click is not None:
                 x_click, y_click = float(target_click["x"]), float(target_click["y"])
                 if is_touch:
-                    ref_move = min(
-                        valid_moves,
-                        key=lambda m: math.hypot(float(m["x"]) - x_click, float(m["y"]) - y_click),
-                    )
-                    x_last, y_last = float(ref_move["x"]), float(ref_move["y"])
-                    delta_d = math.hypot(x_last - x_click, y_last - y_click)
+                    best_d2 = math.inf
+                    x_last = 0.0
+                    y_last = 0.0
+                    found = False
+                    for m in moves:
+                        if isinstance(m, dict) and "x" in m and "y" in m:
+                            mx, my = float(m["x"]), float(m["y"])
+                            dx = mx - x_click
+                            dy = my - y_click
+                            d2 = dx * dx + dy * dy
+                            if not math.isfinite(d2):
+                                d = math.hypot(dx, dy)
+                                cur_best = math.hypot(x_last - x_click, y_last - y_click) if found else math.inf
+                                if not found or d < cur_best:
+                                    best_d2 = math.inf
+                                    x_last, y_last = mx, my
+                                    found = True
+                            elif d2 < best_d2:
+                                best_d2 = d2
+                                x_last, y_last = mx, my
+                                found = True
+                    if found:
+                        delta_d = math.hypot(x_last - x_click, y_last - y_click)
+                        if delta_d > 50.0:
+                            total_risk += 65.0
+                            reasons.append(
+                                f"Click-to-cursor spatial misalignment: Click location ({x_click:.1f}, {y_click:.1f}) is {delta_d:.1f}px away from last pointer position ({x_last:.1f}, {y_last:.1f}) (Trajectory Replay Bot)."
+                            )
                 else:
-                    last_move = valid_moves[-1]
-                    x_last, y_last = float(last_move["x"]), float(last_move["y"])
-                    delta_d = math.hypot(x_last - x_click, y_last - y_click)
-
-                if delta_d > 50.0:
-                    total_risk += 65.0
-                    reasons.append(
-                        f"Click-to-cursor spatial misalignment: Click location ({x_click:.1f}, {y_click:.1f}) is {delta_d:.1f}px away from last pointer position ({x_last:.1f}, {y_last:.1f}) (Trajectory Replay Bot)."
-                    )
+                    last_move = None
+                    for m in reversed(moves):
+                        if isinstance(m, dict) and "x" in m and "y" in m:
+                            last_move = m
+                            break
+                    if last_move is not None:
+                        x_last, y_last = float(last_move["x"]), float(last_move["y"])
+                        delta_d = math.hypot(x_last - x_click, y_last - y_click)
+                        if delta_d > 50.0:
+                            total_risk += 65.0
+                            reasons.append(
+                                f"Click-to-cursor spatial misalignment: Click location ({x_click:.1f}, {y_click:.1f}) is {delta_d:.1f}px away from last pointer position ({x_last:.1f}, {y_last:.1f}) (Trajectory Replay Bot)."
+                            )
         except (ValueError, TypeError, KeyError):
             pass
 
@@ -775,6 +891,7 @@ def analyze_behavior(
             jerk_var = sum((x - mean_j) ** 2 for x in s_jerks) / len(s_jerks)
             if jerk_var < 1e-12:
                 inv_fired.add("jerk")
+                invariance_fired = True
                 total_risk += 60.0
                 reasons.append(
                     "Session Behavioral Invariance: Identical neuromuscular jerk tremor repeated across session requests (deterministic bot template)."
@@ -786,6 +903,7 @@ def analyze_behavior(
             st_var = sum((x - mean_s) ** 2 for x in s_straightness) / len(s_straightness)
             if st_var < 1e-8:
                 inv_fired.add("straight")
+                invariance_fired = True
                 total_risk += 50.0
                 reasons.append(
                     "Session Behavioral Invariance: Zero straightness variance across consecutive session requests."
@@ -817,6 +935,7 @@ def analyze_behavior(
             delta2 = calc_delta(t_last3[1], t_last3[2])
             if delta1 < 0.015 and delta2 < 0.015:
                 inv_fired.add("fuzzy")
+                invariance_fired = True
                 total_risk += 70.0
                 reasons.append(
                     f"Session Behavioral Invariance: High fuzzy kinematic similarity detected across session requests (delta1: {delta1:.4f}, delta2: {delta2:.4f} < 0.015, template replay with jitter)."
@@ -829,17 +948,30 @@ def analyze_behavior(
     # Dokunmatik izler ölçülmedi (kaydırma jestleri doğal olarak benzer şekilde): yalnızca işaretçi izleri.
     shape_hash = None if is_touch else trajectory_shape_hash(telemetry)
     if shape_hash is not None:
+        c = int(shape_hash, 16)
         for hist, scope in ((session_history, "session"), (ip_history, "IP")):
-            hs = [h.get("sh") for h in (hist or []) if isinstance(h, dict) and isinstance(h.get("sh"), str)]
-            if len(hs) < 2:
+            if not hist:
+                continue
+            sh_last = None
+            sh_prev = None
+            for h in reversed(hist):
+                if isinstance(h, dict):
+                    sh_val = h.get("sh")
+                    if isinstance(sh_val, str):
+                        if sh_last is None:
+                            sh_last = sh_val
+                        else:
+                            sh_prev = sh_val
+                            break
+            if sh_prev is None:
                 continue
             try:
-                a, b = int(hs[-2], 16), int(hs[-1], 16)
+                a, b = int(sh_prev, 16), int(sh_last, 16)
             except ValueError:
                 continue
-            c = int(shape_hash, 16)
-            h1, h2 = bin(a ^ b).count("1"), bin(b ^ c).count("1")
+            h1, h2 = (a ^ b).bit_count(), (b ^ c).bit_count()
             if h1 <= SHAPE_INVARIANCE_MAX_HAMMING and h2 <= SHAPE_INVARIANCE_MAX_HAMMING:
+                invariance_fired = True
                 total_risk += 70.0
                 reasons.append(
                     f"Session Behavioral Invariance: Same normalized trajectory shape repeated across {scope} requests "
@@ -871,37 +1003,37 @@ def analyze_behavior(
     final_bot_score = max(heuristic_score, ai_score)
 
     # Brave Farbling Override: Sadece ve sadece başka kritik anomali yoksa skoru düşür
-    typing_speed_anomaly = features.get("key_count", 0) >= 3 and (
-        features.get("key_interval_var", 50.0) < 2.0 or _superhuman_key_interval(features)
-    )
-    fitts_violation = (
-        not is_touch
-        and kinematic_click_count > 0
-        and features.get("total_distance", 0) > 50
-        and features.get("terminal_decel_ratio", 0.0) > 0.70
-    )
-    has_critical_bot_anomaly = (
-        is_stealth_automation
-        or (not features.get("screen_valid", True))
-        or typing_speed_anomaly
-        or fitts_violation
-        or (recent_request_count > 5 and freq_anomaly >= 0.95)
-        or (features.get("max_velocity", 0.0) > 15.0)
-        or (ai_score >= 50.0)  # 1D-CNN AI bot kararı Brave ile bypass edilemez
-        or (heuristic_score >= 70.0)  # Yüksek bot anomalisi Brave ile bypass edilemez
-        or (features.get("dt_var", 1.0) < 0.01 and features.get("mouse_points", 0) >= 10)
-        or any("Session Behavioral Invariance" in r for r in reasons)
-        or (not weak_trace_gated and any("Synthetic harmonic oscillator tremor" in r for r in reasons))
-        or any("Unnatural polynomial acceleration curve" in r for r in reasons)
-        or any("Synthetic differential curvature" in r for r in reasons)
-    )
-
     is_brave_like = is_dual_hook or browser_data.get("is_webgl_hooked") or browser_data.get("is_canvas_hooked")
-    if is_brave_like and has_human_motion and not has_critical_bot_anomaly:
-        final_bot_score = min(final_bot_score, 34.0)
-        reasons.append(
-            "AI and heuristic scores capped at 34.0 due to verified organic human motion with privacy farbling."
+    if is_brave_like and has_human_motion:
+        typing_speed_anomaly = features.get("key_count", 0) >= 3 and (
+            features.get("key_interval_var", 50.0) < 2.0 or _superhuman_key_interval(features)
         )
+        fitts_violation = (
+            not is_touch
+            and kinematic_click_count > 0
+            and features.get("total_distance", 0) > 50
+            and features.get("terminal_decel_ratio", 0.0) > 0.70
+        )
+        has_critical_bot_anomaly = (
+            is_stealth_automation
+            or (not features.get("screen_valid", True))
+            or typing_speed_anomaly
+            or fitts_violation
+            or (recent_request_count > 5 and freq_anomaly >= 0.95)
+            or (features.get("max_velocity", 0.0) > 15.0)
+            or (ai_score >= 50.0)  # 1D-CNN AI bot kararı Brave ile bypass edilemez
+            or (heuristic_score >= 70.0)  # Yüksek bot anomalisi Brave ile bypass edilemez
+            or (features.get("dt_var", 1.0) < 0.01 and features.get("mouse_points", 0) >= 10)
+            or invariance_fired
+            or (not weak_trace_gated and harmonic_tremor_fired)
+            or poly_accel_fired
+            or curvature_fired
+        )
+        if not has_critical_bot_anomaly:
+            final_bot_score = min(final_bot_score, 34.0)
+            reasons.append(
+                "AI and heuristic scores capped at 34.0 due to verified organic human motion with privacy farbling."
+            )
 
     classification = "Bot" if final_bot_score >= 50.0 else "Human"
 
@@ -921,6 +1053,7 @@ def analyze_behavior(
         ai_score=ai_score,
         classification=classification,
         reasons=reasons,
+        has_session_invariance=invariance_fired,
     )
 
     details = {
@@ -951,6 +1084,7 @@ def classify_threat(
     ai_score: float,
     classification: str,
     reasons: list[str] | None = None,
+    has_session_invariance: bool | None = None,
 ) -> str:
     """
     Deterministik Tehdit Atıf Hiyerarşisi:
@@ -959,7 +1093,9 @@ def classify_threat(
     if classification == "Human":
         return "CLEAN_HUMAN"
 
-    if reasons and any("Session Behavioral Invariance" in r for r in reasons):
+    if has_session_invariance or (
+        has_session_invariance is None and reasons and any("Session Behavioral Invariance" in r for r in reasons)
+    ):
         return "SESSION_INVARIANCE_BOT"
 
     browser_data = telemetry.get("browser", {}) if isinstance(telemetry, dict) else {}

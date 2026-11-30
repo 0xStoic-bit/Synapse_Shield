@@ -34,8 +34,11 @@ try:
     from synapse_shield.metrics import (
         METRICS_ENABLED,
         synapse_inference_latency_seconds,
+        synapse_nonce_store_unavailable_total,
         synapse_pow_solved_total,
+        synapse_proxy_config_warnings_total,
         synapse_replays_detected_total,
+        synapse_request_duration_seconds,
         synapse_requests_total,
         synapse_shadow_cohort_total,
         synapse_shadow_outcomes_total,
@@ -46,6 +49,9 @@ try:
 except ImportError:
     METRICS_ENABLED = False
     synapse_inference_latency_seconds = None
+    synapse_nonce_store_unavailable_total = None
+    synapse_proxy_config_warnings_total = None
+    synapse_request_duration_seconds = None
     synapse_requests_total = None
     synapse_replays_detected_total = None
     synapse_pow_solved_total = None
@@ -278,6 +284,8 @@ def get_proxy_header_setting() -> tuple[str, bool]:
     cleaned = raw.strip().lower()
     if cleaned in VALID_PROXY_HEADERS:
         return cleaned, True
+    if METRICS_ENABLED and synapse_proxy_config_warnings_total is not None:
+        synapse_proxy_config_warnings_total.labels(kind="unknown_header").inc()
     if not _unknown_proxy_header_warned:
         logger.warning(
             "Unknown SYNAPSE_PROXY_HEADER value '%s'; falling back to '%s'",
@@ -380,6 +388,8 @@ def resolve_client_ip(
 
     # Warn once when a trusted request carries cf-connecting-ip but proxy header is not cf-connecting-ip
     if "cf-connecting-ip" in header_dict and proxy_header != "cf-connecting-ip":
+        if METRICS_ENABLED and synapse_proxy_config_warnings_total is not None:
+            synapse_proxy_config_warnings_total.labels(kind="cloudflare_hint").inc()
         if not _cf_connecting_ip_warned:
             logger.warning(
                 "behind Cloudflare? set SYNAPSE_PROXY_HEADER=cf-connecting-ip, otherwise all visitors look like Cloudflare edge IPs"
@@ -544,7 +554,9 @@ def report_shadow_outcome(decision: SynapseDecision, completed: bool) -> bool:
     return True
 
 
-def _nonce_store_unavailable_decision() -> SynapseDecision:
+def _nonce_store_unavailable_decision(path: str = "token") -> SynapseDecision:
+    if METRICS_ENABLED and synapse_nonce_store_unavailable_total is not None:
+        synapse_nonce_store_unavailable_total.labels(path=path).inc()
     return SynapseDecision(
         allowed=False,
         status_code=503,
@@ -612,6 +624,39 @@ def evaluate_synapse_request_sync(
     ``short_trace_challenge`` (default on; env ``SYNAPSE_SHORT_TRACE_CHALLENGE=0``) does the same for pointer
     traces whose score the short-trace gate (engine #38a) lowered.
     """
+    req_start = time.perf_counter()
+    try:
+        return _evaluate_synapse_request_sync_inner(
+            client_ip=client_ip,
+            user_agent=user_agent,
+            token=token,
+            max_risk_score=max_risk_score,
+            accessibility_mode=accessibility_mode,
+            mode=mode,
+            pow_nonce=pow_nonce,
+            pow_salt=pow_salt,
+            enable_pow=enable_pow,
+            keyboard_only_challenge=keyboard_only_challenge,
+            short_trace_challenge=short_trace_challenge,
+        )
+    finally:
+        if METRICS_ENABLED and synapse_request_duration_seconds is not None:
+            synapse_request_duration_seconds.observe(time.perf_counter() - req_start)
+
+
+def _evaluate_synapse_request_sync_inner(
+    client_ip: str,
+    user_agent: str,
+    token: str | None,
+    max_risk_score: float = 50.0,
+    accessibility_mode: bool = False,
+    mode: str = "enforce",
+    pow_nonce: str | None = None,
+    pow_salt: str | None = None,
+    enable_pow: bool | None = None,
+    keyboard_only_challenge: bool | None = None,
+    short_trace_challenge: bool | None = None,
+) -> SynapseDecision:
     storage = get_storage()
     if enable_pow is None:
         enable_pow = os.environ.get("SYNAPSE_ENABLE_POW", "").lower() in ("1", "true")
@@ -685,7 +730,7 @@ def evaluate_synapse_request_sync(
             dos_decision = _count_and_check_dos_on_unavailable(storage, client_ip)
             if dos_decision is not None:
                 return dos_decision
-            return _nonce_store_unavailable_decision()
+            return _nonce_store_unavailable_decision(path="token")
 
         is_replay = reason == "REPLAY_DETECTED" or "Replay" in reason or "Yeniden Oynatma" in reason
         if is_replay:
@@ -809,7 +854,7 @@ def evaluate_synapse_request_sync(
                 pow_salt, str(pow_nonce), client_ip=client_ip
             )
             if pow_reason == NONCE_STORE_UNAVAILABLE:
-                return _nonce_store_unavailable_decision()
+                return _nonce_store_unavailable_decision(path="pow")
 
         if is_pow_valid:
             bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))

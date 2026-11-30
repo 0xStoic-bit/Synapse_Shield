@@ -6,10 +6,10 @@ Helpers that are not part of the installed package. Most attack scripts target a
 
 | Script | Purpose |
 | :--- | :--- |
-| `bump_version.py` | Synchronise the version number across the Python package, Rust crate and SDK packages |
+| `bump_version.py` | Synchronise the version number across the Python package, Rust crate and SDK packages. Keeps each file's line endings and refuses anything that is not a version (`python scripts/bump_version.py 0.12.2`). Afterwards run `cargo update --workspace` in `crates/synapse_core_rs` so `Cargo.lock` matches (CI builds with `--locked`) |
 | `sri_hash.py` | Subresource Integrity tag for the published browser SDK (`--check <hash>` for CI) |
 | `measure_readme_benchmarks.py` | Re-measure the attack table in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md), in-process, no network |
-| `measure_engine_latency.py` | p50 / p95 engine latency at 60, 150 and 300 cursor points (needs the native Rust core) |
+| `measure_engine_latency.py` | p50 / p95 / p99 latency at 60, 150 and 300 cursor points. `--full-path` times the whole request decision (signed token, isolated database, fresh client IP per run), `--breakdown` times each stage, `--cnn off`, `--python`, `--json PATH` |
 | `make_readme_gifs.py` | Regenerate `docs/assets/*.gif` from the project's own generators and engine |
 | `train_sequence_ai.py` | Original (v0.6) training script of the bundled CNN weights: synthetic data only |
 
