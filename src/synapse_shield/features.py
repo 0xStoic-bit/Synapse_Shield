@@ -460,113 +460,81 @@ def extract_features(telemetry: dict[str, Any], force_python: bool = False) -> d
     if isinstance(keystrokes, list) and len(keystrokes) > 0:
         keystrokes = keystrokes[:150]  # DoS koruması: en fazla 150 tuş vuruşu işle
 
-        # A. SDK'dan gelen down/up olay akışını eşleştir (Dwell Time & Key Count Parity)
-        has_event_types = any(isinstance(k, dict) and k.get("type") in ("down", "up") for k in keystrokes)
+        # A. SDK'dan gelen down/up olay akışını eşleştir (Dwell Time & Key Count Parity; lib.rs ile birebir)
+        detailed = []
+        pending_downs: dict[str, list[Any]] = {}
+        for k in keystrokes:
+            if not isinstance(k, dict):
+                continue
 
-        if has_event_types:
-            detailed = []
-            pending_downs: dict[str, list[Any]] = {}
-            for k in keystrokes:
-                if not isinstance(k, dict):
-                    continue
-                k_type = k.get("type", "down")
-                k_key = str(k.get("key", "unknown"))
-
-                t_val = None
-                has_non_finite = False
-                for kn in ["t", "down", "time"]:
-                    v = k.get(kn)
-                    if isinstance(v, (int, float)):
-                        fv = _as_finite_number(v)
-                        if fv is None:
-                            if isinstance(v, float):
-                                has_non_finite = True
-                                break
-                        elif t_val is None:
-                            t_val = fv
-                if has_non_finite or t_val is None:
-                    continue
-
-                up_num = _as_finite_number(k.get("up"))
-                if "up" in k and isinstance(k["up"], float) and up_num is None:
-                    continue
-                dur_num = _as_finite_number(k.get("duration_ms"))
-                if "duration_ms" in k and isinstance(k["duration_ms"], float) and dur_num is None:
-                    continue
-                down_num = _as_finite_number(k.get("down"))
-                if "down" in k and isinstance(k["down"], float) and down_num is None:
-                    continue
-
-                if k_type == "down":
-                    pending_downs.setdefault(k_key, []).append((t_val, k.get("is_freq_digraph")))
-                elif k_type == "up":
-                    up_t = up_num if up_num is not None else t_val
-
-                    down_freq = k.get("is_freq_digraph")
-                    if pending_downs.get(k_key):
-                        down_t, stored_freq = pending_downs[k_key].pop(0)
-                        if stored_freq is not None:
-                            down_freq = stored_freq
-                        entry = {"key": k_key, "down": down_t, "up": up_t}
-                        if down_freq is not None:
-                            entry["is_freq_digraph"] = bool(down_freq)
-                        detailed.append(entry)
-                    elif dur_num is not None:
-                        entry = {"key": k_key, "down": up_t - dur_num, "up": up_t}
-                        if down_freq is not None:
-                            entry["is_freq_digraph"] = bool(down_freq)
-                        detailed.append(entry)
-                    elif down_num is not None:
-                        entry = {"key": k_key, "down": down_num, "up": up_t}
-                        if down_freq is not None:
-                            entry["is_freq_digraph"] = bool(down_freq)
-                        detailed.append(entry)
-
-            # Kalan eşleşmemiş keydown'ları ekle
-            for k_key, down_list in pending_downs.items():
-                for item in down_list:
-                    if isinstance(item, tuple):
-                        down_t, stored_freq = item
+            t_val = None
+            down_num = None
+            has_non_finite = False
+            for kn in ("t", "down", "time"):
+                v = k.get(kn)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    fv = _as_finite_number(v)
+                    if fv is None:
+                        if isinstance(v, float):
+                            has_non_finite = True
+                            break
                     else:
-                        down_t, stored_freq = item, None
-                    entry = {"key": k_key, "down": down_t, "up": None}
+                        if kn == "down":
+                            down_num = fv
+                        if t_val is None:
+                            t_val = fv
+            if has_non_finite or t_val is None:
+                continue
+
+            raw_up = k.get("up")
+            up_num = None if isinstance(raw_up, bool) else _as_finite_number(raw_up)
+            if "up" in k and isinstance(raw_up, float) and up_num is None:
+                continue
+            raw_dur = k.get("duration_ms")
+            dur_num = None if isinstance(raw_dur, bool) else _as_finite_number(raw_dur)
+            if "duration_ms" in k and isinstance(raw_dur, float) and dur_num is None:
+                continue
+
+            raw_key = k.get("key")
+            k_key = raw_key if isinstance(raw_key, str) else "unknown"
+            raw_type = k.get("type")
+            k_type = raw_type if isinstance(raw_type, str) else None
+
+            if k_type == "down":
+                pending_downs.setdefault(k_key, []).append((t_val, k.get("is_freq_digraph")))
+            elif k_type == "up":
+                up_t = up_num if up_num is not None else t_val
+                down_freq = k.get("is_freq_digraph")
+                final_down = None
+                if pending_downs.get(k_key):
+                    down_t, stored_freq = pending_downs[k_key].pop(0)
                     if stored_freq is not None:
-                        entry["is_freq_digraph"] = bool(stored_freq)
+                        down_freq = stored_freq
+                    final_down = down_t
+                elif dur_num is not None:
+                    final_down = up_t - dur_num
+                elif down_num is not None:
+                    final_down = down_num
+
+                if final_down is not None and math.isfinite(final_down):
+                    entry = {"key": k_key, "down": final_down, "up": up_t}
+                    if down_freq is not None:
+                        entry["is_freq_digraph"] = bool(down_freq)
                     detailed.append(entry)
-        else:
-            detailed = []
-            for k in keystrokes:
-                if isinstance(k, dict):
-                    t_val = None
-                    has_non_finite = False
-                    for kn in ["t", "down", "time"]:
-                        v = k.get(kn)
-                        if isinstance(v, (int, float)):
-                            fv = _as_finite_number(v)
-                            if fv is None:
-                                if isinstance(v, float):
-                                    has_non_finite = True
-                                    break
-                            elif t_val is None:
-                                t_val = fv
-                    if has_non_finite or t_val is None:
-                        continue
+            else:
+                up_final = up_num if up_num is not None else (t_val + dur_num if dur_num is not None else None)
+                entry = {"key": k_key, "down": t_val, "up": up_final}
+                if "is_freq_digraph" in k:
+                    entry["is_freq_digraph"] = bool(k["is_freq_digraph"])
+                detailed.append(entry)
 
-                    up_final = _as_finite_number(k.get("up"))
-                    if "up" in k and isinstance(k["up"], float) and up_final is None:
-                        continue
-                    dur_val = _as_finite_number(k.get("duration_ms"))
-                    if "duration_ms" in k and isinstance(k["duration_ms"], float) and dur_val is None:
-                        continue
-
-                    key_str = str(k.get("key", "unknown"))
-                    if up_final is None and dur_val is not None:
-                        up_final = t_val + dur_val
-
-                    entry = {"key": key_str, "down": t_val, "up": up_final}
-                    if "is_freq_digraph" in k:
-                        entry["is_freq_digraph"] = bool(k["is_freq_digraph"])
-                    detailed.append(entry)
+        # Kalan eşleşmemiş keydown'ları ekle
+        for k_key, down_list in pending_downs.items():
+            for down_t, stored_freq in down_list:
+                entry = {"key": k_key, "down": down_t, "up": None}
+                if stored_freq is not None:
+                    entry["is_freq_digraph"] = bool(stored_freq)
+                detailed.append(entry)
 
         features["key_count"] = len(detailed)
         if len(detailed) > 0:

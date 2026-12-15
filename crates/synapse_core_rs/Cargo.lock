@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "synapse_core_rs"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "criterion",
  "hmac",

@@ -68,6 +68,8 @@ Retraining needs stored traces (`SYNAPSE_STORE_RAW_TELEMETRY=1`); without them u
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `SYNAPSE_REDIS_URL` (or `REDIS_URL`) | unset → SQLite | Shared nonces, strikes, bans and fingerprints across workers/servers (`SET NX EX`). If Redis is down, each pod falls back to its local SQLite: bans stay enforced, but a token can be replayed once per pod during the outage (bounded by the 60 s token life and the client binding hash). Run Redis highly available and monitor it if that matters to you. |
+| `SYNAPSE_REDIS_CB_THRESHOLD` | `3` | Consecutive Redis errors before opening the circuit breaker and routing directly to SQLite (`0` disables the breaker). |
+| `SYNAPSE_REDIS_CB_COOLDOWN_SEC` | `5.0` | Seconds the Redis circuit breaker stays open before probing Redis again. |
 | `SYNAPSE_DB_PATH` | `<tmp>/synapse_shield.db` | SQLite database (WAL). |
 | `SYNAPSE_STORE_RAW_TELEMETRY` | `0` | `1` keeps full traces in the log (coordinates and timings; typed characters are always masked) so `retrain` can learn from your traffic. |
 | `SYNAPSE_PRIVACY_MODE` | `strict` | Log rows keep a masked IP (/24, /64) and a coarse User-Agent family (`Chrome/131 Windows`); `hash` keeps HMACs; `off` keeps raw values. |

@@ -890,9 +890,33 @@ def _unique_member(now: float) -> str:
 class RedisStorageBackend(StorageBackend):
     """Distributed Redis-backed storage provider for high-availability clusters."""
 
-    def __init__(self, redis_url: str, client: Optional[object] = None, fallback: Optional[StorageBackend] = None):
+    def __init__(
+        self,
+        redis_url: str,
+        client: Optional[object] = None,
+        fallback: Optional[StorageBackend] = None,
+        circuit_breaker_threshold: Optional[int] = None,
+        circuit_breaker_cooldown_sec: Optional[float] = None,
+    ):
         self.redis_url = redis_url
         self.fallback = fallback or SQLiteStorageBackend()
+        if circuit_breaker_threshold is None:
+            try:
+                circuit_breaker_threshold = int(os.environ.get("SYNAPSE_REDIS_CB_THRESHOLD", "3"))
+            except ValueError:
+                circuit_breaker_threshold = 3
+        if circuit_breaker_cooldown_sec is None:
+            try:
+                circuit_breaker_cooldown_sec = float(os.environ.get("SYNAPSE_REDIS_CB_COOLDOWN_SEC", "5.0"))
+            except ValueError:
+                circuit_breaker_cooldown_sec = 5.0
+        self._cb_threshold = max(0, int(circuit_breaker_threshold))
+        self._cb_cooldown_sec = max(0.0, float(circuit_breaker_cooldown_sec))
+        self._cb_lock = threading.Lock()
+        self._cb_consecutive_failures = 0
+        self._cb_open_until = 0.0
+        self._monotonic = time.monotonic
+
         if client is not None:
             self.client = client
         else:
@@ -912,39 +936,83 @@ class RedisStorageBackend(StorageBackend):
                     "Lütfen 'pip install synapse-shield[redis]' veya 'pip install redis' çalıştırın."
                 )
 
+    def _circuit_is_open(self) -> bool:
+        if self._cb_threshold <= 0:
+            return False
+        now = self._monotonic()
+        with self._cb_lock:
+            return now < self._cb_open_until
+
+    def _record_redis_success(self) -> None:
+        with self._cb_lock:
+            self._cb_consecutive_failures = 0
+            self._cb_open_until = 0.0
+
+    def _record_redis_failure(self, op: str, err: Exception) -> None:
+        opened = False
+        with self._cb_lock:
+            self._cb_consecutive_failures += 1
+            if self._cb_threshold > 0 and self._cb_consecutive_failures >= self._cb_threshold:
+                now = self._monotonic()
+                opened = now >= self._cb_open_until
+                self._cb_open_until = now + self._cb_cooldown_sec
+        if opened:
+            logger.warning(
+                "Redis circuit breaker opened for %.1fs after %d consecutive failures (op=%s, err=%s)",
+                self._cb_cooldown_sec,
+                self._cb_consecutive_failures,
+                op,
+                err,
+            )
+
+    def _fallback_consume_nonce(self, nonce: str, ttl_sec: int) -> NonceResult:
+        try:
+            fb_res = self.fallback.consume_nonce(nonce, ttl_sec=ttl_sec)
+            return normalize_nonce_result(fb_res)
+        except Exception as fb_err:
+            logger.error("Fallback consume_nonce also failed (%s)", fb_err)
+            return NonceResult.UNAVAILABLE
+
     def consume_nonce(self, nonce: str, ttl_sec: int = 120) -> NonceResult:
         """Atomic SET key 1 EX ttl NX - returns FRESH if key was set, REPLAY if already existed."""
+        if self._circuit_is_open():
+            return self._fallback_consume_nonce(nonce, ttl_sec)
         try:
             key = f"synapse:nonce:{nonce}"
             res = self.client.set(key, "1", ex=ttl_sec, nx=True)
+            self._record_redis_success()
             if res:
                 return NonceResult.FRESH
             return NonceResult.REPLAY
         except Exception as e:
             # While Redis is unreachable, fall back to SQLite.
             # If the fallback also fails, return UNAVAILABLE so the request can be retried (503) without a strike.
+            self._record_redis_failure("consume_nonce", e)
             logger.warning("Redis consume_nonce failed (%s), falling back to SQLite", e)
-            try:
-                fb_res = self.fallback.consume_nonce(nonce, ttl_sec=ttl_sec)
-                return normalize_nonce_result(fb_res)
-            except Exception as fb_err:
-                logger.error("Fallback consume_nonce also failed (%s)", fb_err)
-                return NonceResult.UNAVAILABLE
+            return self._fallback_consume_nonce(nonce, ttl_sec)
 
     def is_ip_banned(self, ip: str) -> bool:
+        if self._circuit_is_open():
+            return self.fallback.is_ip_banned(ip)
         try:
             key = f"synapse:ban:{ip}"
-            return bool(self.client.exists(key))
+            res = bool(self.client.exists(key))
+            self._record_redis_success()
+            return res
         except Exception as e:
+            self._record_redis_failure("is_ip_banned", e)
             logger.warning("Redis is_ip_banned failed (%s), falling back to SQLite", e)
             return self.fallback.is_ip_banned(ip)
 
     def ban_ip(self, ip: str, duration_sec: int = 60, reason: str = "4 ardışık bot kararı") -> None:
-        try:
-            key = f"synapse:ban:{ip}"
-            self.client.set(key, reason, ex=duration_sec)
-        except Exception as e:
-            logger.warning("Redis ban_ip failed (%s), falling back to SQLite", e)
+        if not self._circuit_is_open():
+            try:
+                key = f"synapse:ban:{ip}"
+                self.client.set(key, reason, ex=duration_sec)
+                self._record_redis_success()
+            except Exception as e:
+                self._record_redis_failure("ban_ip", e)
+                logger.warning("Redis ban_ip failed (%s), falling back to SQLite", e)
         # Bans are always mirrored into the local fallback. Otherwise a Redis outage would make
         # is_ip_banned() fall back to a store that never saw the ban, and quarantined IPs would
         # pass for the duration of the outage (fail-open). Bans are rare, so the write is cheap.
@@ -954,11 +1022,14 @@ class RedisStorageBackend(StorageBackend):
             logger.warning("Fallback ban mirror failed (%s)", e)
 
     def unban_ip(self, ip: str) -> None:
-        try:
-            key = f"synapse:ban:{ip}"
-            self.client.delete(key)
-        except Exception as e:
-            logger.warning("Redis unban_ip failed (%s), falling back to SQLite", e)
+        if not self._circuit_is_open():
+            try:
+                key = f"synapse:ban:{ip}"
+                self.client.delete(key)
+                self._record_redis_success()
+            except Exception as e:
+                self._record_redis_failure("unban_ip", e)
+                logger.warning("Redis unban_ip failed (%s), falling back to SQLite", e)
         try:
             self.fallback.unban_ip(ip)
         except Exception as e:
@@ -972,6 +1043,10 @@ class RedisStorageBackend(StorageBackend):
         ban_duration_sec: int = 60,
         reason: str = "4 ardışık bot kararı",
     ) -> bool:
+        if self._circuit_is_open():
+            return self.fallback.record_bot_strike(
+                ip, threshold=threshold, window_sec=window_sec, ban_duration_sec=ban_duration_sec, reason=reason
+            )
         try:
             key = f"synapse:strikes:{ip}"
             now = time.time()
@@ -985,6 +1060,7 @@ class RedisStorageBackend(StorageBackend):
             # 4. TTL güncelle (pencerenin 2 katı süre)
             pipeline.expire(key, window_sec * 2)
             results = pipeline.execute()
+            self._record_redis_success()
 
             count = results[2]
             if count >= threshold:
@@ -993,12 +1069,15 @@ class RedisStorageBackend(StorageBackend):
                 return True
             return False
         except Exception as e:
+            self._record_redis_failure("record_bot_strike", e)
             logger.warning("Redis record_bot_strike failed (%s), falling back to SQLite", e)
             return self.fallback.record_bot_strike(
                 ip, threshold=threshold, window_sec=window_sec, ban_duration_sec=ban_duration_sec, reason=reason
             )
 
     def get_bot_strike_count(self, ip: str, window_sec: int = 60) -> int:
+        if self._circuit_is_open():
+            return self.fallback.get_bot_strike_count(ip, window_sec)
         try:
             key = f"synapse:strikes:{ip}"
             now = time.time()
@@ -1006,12 +1085,17 @@ class RedisStorageBackend(StorageBackend):
             pipeline.zremrangebyscore(key, 0, now - window_sec)
             pipeline.zcard(key)
             results = pipeline.execute()
+            self._record_redis_success()
             return int(results[1])
         except Exception as e:
+            self._record_redis_failure("get_bot_strike_count", e)
             logger.warning("Redis get_bot_strike_count failed (%s), falling back to SQLite", e)
             return self.fallback.get_bot_strike_count(ip, window_sec)
 
     def record_client_strike(self, client_key: str, window_sec: int = 60) -> None:
+        if self._circuit_is_open():
+            self.fallback.record_client_strike(client_key, window_sec)
+            return
         try:
             key = f"synapse:cstrikes:{client_key}"
             now = time.time()
@@ -1020,39 +1104,58 @@ class RedisStorageBackend(StorageBackend):
             pipeline.zadd(key, {_unique_member(now): now})
             pipeline.expire(key, window_sec * 2)
             pipeline.execute()
+            self._record_redis_success()
         except Exception as e:
+            self._record_redis_failure("record_client_strike", e)
             logger.warning("Redis record_client_strike failed (%s), falling back to SQLite", e)
             self.fallback.record_client_strike(client_key, window_sec)
 
     def get_client_strike_count(self, client_key: str, window_sec: int = 60) -> int:
+        if self._circuit_is_open():
+            return self.fallback.get_client_strike_count(client_key, window_sec)
         try:
             key = f"synapse:cstrikes:{client_key}"
             now = time.time()
             pipeline = self.client.pipeline()
             pipeline.zremrangebyscore(key, 0, now - window_sec)
             pipeline.zcard(key)
-            return int(pipeline.execute()[1])
+            count = int(pipeline.execute()[1])
+            self._record_redis_success()
+            return count
         except Exception as e:
+            self._record_redis_failure("get_client_strike_count", e)
             logger.warning("Redis get_client_strike_count failed (%s), falling back to SQLite", e)
             return self.fallback.get_client_strike_count(client_key, window_sec)
 
     def consume_trajectory_fp(self, fp: str, ttl_sec: int = 3600) -> bool:
+        if self._circuit_is_open():
+            return self.fallback.consume_trajectory_fp(fp, ttl_sec=ttl_sec)
         try:
-            return bool(self.client.set(f"synapse:trajfp:{fp}", "1", ex=ttl_sec, nx=True))
+            res = bool(self.client.set(f"synapse:trajfp:{fp}", "1", ex=ttl_sec, nx=True))
+            self._record_redis_success()
+            return res
         except Exception as e:
+            self._record_redis_failure("consume_trajectory_fp", e)
             logger.warning("Redis consume_trajectory_fp failed (%s), falling back to SQLite", e)
             return self.fallback.consume_trajectory_fp(fp, ttl_sec=ttl_sec)
 
     def clear_all(self) -> None:
+        if self._circuit_is_open():
+            self.fallback.clear_all()
+            return
         try:
             keys = list(self.client.scan_iter("synapse:*"))
             if keys:
                 self.client.delete(*keys)
+            self._record_redis_success()
         except Exception as e:
+            self._record_redis_failure("clear_all", e)
             logger.warning("Redis clear_all failed (%s), falling back to SQLite", e)
             self.fallback.clear_all()
 
     def record_and_get_request_count(self, ip: str, window_sec: int = 10) -> int:
+        if self._circuit_is_open():
+            return self.fallback.record_and_get_request_count(ip, window_sec)
         try:
             key = f"synapse:req_count:{ip}"
             now = time.time()
@@ -1062,14 +1165,19 @@ class RedisStorageBackend(StorageBackend):
             pipeline.zcard(key)
             pipeline.expire(key, window_sec * 2)
             results = pipeline.execute()
+            self._record_redis_success()
             return int(results[2])
         except Exception as e:
+            self._record_redis_failure("record_and_get_request_count", e)
             logger.warning("Redis record_and_get_request_count failed (%s), falling back to SQLite", e)
             return self.fallback.record_and_get_request_count(ip, window_sec)
 
     def record_session_telemetry(
         self, session_id: str, metrics: dict, max_history: int = 10, window_sec: int = 300
     ) -> None:
+        if self._circuit_is_open():
+            self.fallback.record_session_telemetry(session_id, metrics, max_history, window_sec)
+            return
         try:
             key = f"synapse:session:{session_id}"
             now = time.time()
@@ -1080,14 +1188,19 @@ class RedisStorageBackend(StorageBackend):
             pipeline.ltrim(key, -max_history, -1)
             pipeline.expire(key, window_sec)
             pipeline.execute()
+            self._record_redis_success()
         except Exception as e:
+            self._record_redis_failure("record_session_telemetry", e)
             logger.warning("Redis record_session_telemetry failed (%s), falling back to SQLite", e)
             self.fallback.record_session_telemetry(session_id, metrics, max_history, window_sec)
 
     def get_session_telemetries(self, session_id: str, window_sec: int = 300) -> list[dict]:
+        if self._circuit_is_open():
+            return self.fallback.get_session_telemetries(session_id, window_sec)
         try:
             key = f"synapse:session:{session_id}"
             items = self.client.lrange(key, 0, -1)
+            self._record_redis_success()
             now = time.time()
             res = []
             for item in items:
@@ -1099,6 +1212,7 @@ class RedisStorageBackend(StorageBackend):
                     pass
             return res
         except Exception as e:
+            self._record_redis_failure("get_session_telemetries", e)
             logger.warning("Redis get_session_telemetries failed (%s), falling back to SQLite", e)
             return self.fallback.get_session_telemetries(session_id, window_sec)
 

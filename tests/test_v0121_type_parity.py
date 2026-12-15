@@ -55,34 +55,32 @@ def _assert_full_parity(tel: dict, tol: float = 1e-5) -> tuple[dict, dict]:
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize("field", ["x", "y", "t", "r", "f", "source"])
-@pytest.mark.parametrize("val_name,val", _TYPE_VALUES)
-def test_mouse_movements_type_matrix(field, val_name, val):
+def test_mouse_movements_type_matrix():
     base = [
         {"x": 100.0, "y": 100.0, "t": 1000.0},
         {"x": 120.0, "y": 115.0, "t": 1020.0},
         {"x": 145.0, "y": 135.0, "t": 1045.0},
     ]
-    probe = {"x": 180.0, "y": 160.0, "t": 1070.0, "r": 5.0, "f": 0.4, "source": "touch"}
-    if val is _MISSING:
-        probe.pop(field, None)
-    else:
-        probe[field] = val
-    tel = {"mouse_movements": base + [probe], "browser": {"screen_width": 1920, "screen_height": 1080}}
-    _assert_full_parity(tel)
+    for field in ("x", "y", "t", "r", "f", "source"):
+        for _val_name, val in _TYPE_VALUES:
+            probe = {"x": 180.0, "y": 160.0, "t": 1070.0, "r": 5.0, "f": 0.4, "source": "touch"}
+            if val is _MISSING:
+                probe.pop(field, None)
+            else:
+                probe[field] = val
+            _assert_full_parity({"mouse_movements": base + [probe], "browser": {"screen_width": 1920, "screen_height": 1080}})
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize("field", ["x", "y", "t", "r", "tap_duration_ms", "duration_ms", "source", "extra_num"])
-@pytest.mark.parametrize("val_name,val", _TYPE_VALUES)
-def test_clicks_type_matrix(field, val_name, val):
-    click = {"x": 100.0, "y": 200.0, "t": 1000.0}
-    if val is _MISSING:
-        click.pop(field, None)
-    else:
-        click[field] = val
-    tel = {"clicks": [click], "browser": {"screen_width": 1920, "screen_height": 1080}}
-    _assert_full_parity(tel)
+def test_clicks_type_matrix():
+    for field in ("x", "y", "t", "r", "tap_duration_ms", "duration_ms", "source", "extra_num"):
+        for _val_name, val in _TYPE_VALUES:
+            click = {"x": 100.0, "y": 200.0, "t": 1000.0}
+            if val is _MISSING:
+                click.pop(field, None)
+            else:
+                click[field] = val
+            _assert_full_parity({"clicks": [click], "browser": {"screen_width": 1920, "screen_height": 1080}})
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
@@ -96,47 +94,47 @@ def test_clicks_tap_duration_precedence_and_extra_keys():
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize("field", ["t", "down", "time", "up", "duration_ms", "key", "is_freq_digraph"])
-@pytest.mark.parametrize("val_name,val", _TYPE_VALUES)
-def test_keystrokes_type_matrix(field, val_name, val):
-    k1 = {"key": "a", "t": 1000.0, "up": 1080.0}
-    if val is _MISSING:
-        k1.pop(field, None)
-    else:
-        k1[field] = val
-    tel = {
-        "keystrokes": [
-            k1,
-            {"key": "b", "t": 1200.0, "up": 1290.0},
-            {"key": "c", "t": 1410.0, "up": 1500.0},
-        ],
-        "browser": {"screen_width": 1920, "screen_height": 1080},
-    }
-    _assert_full_parity(tel)
+def test_keystrokes_type_matrix():
+    for field in ("t", "down", "time", "up", "duration_ms", "key", "is_freq_digraph"):
+        for _val_name, val in _TYPE_VALUES:
+            k1 = {"key": "a", "t": 1000.0, "up": 1080.0}
+            if val is _MISSING:
+                k1.pop(field, None)
+            else:
+                k1[field] = val
+            tel = {
+                "keystrokes": [
+                    k1,
+                    {"key": "b", "t": 1200.0, "up": 1290.0},
+                    {"key": "c", "t": 1410.0, "up": 1500.0},
+                ],
+                "browser": {"screen_width": 1920, "screen_height": 1080},
+            }
+            _assert_full_parity(tel)
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize("field", ["x", "y", "t", "extra_num"])
-@pytest.mark.parametrize("val_name,val", _TYPE_VALUES)
-def test_scrolls_dict_type_matrix(field, val_name, val):
-    s = {"x": 10.0, "y": 20.0, "t": 1000.0}
-    if val is _MISSING:
-        s.pop(field, None)
-    else:
-        s[field] = val
-    _assert_full_parity({"scrolls": [s]})
+def test_scrolls_dict_type_matrix():
+    for field in ("x", "y", "t", "extra_num"):
+        for _val_name, val in _TYPE_VALUES:
+            s = {"x": 10.0, "y": 20.0, "t": 1000.0}
+            if val is _MISSING:
+                s.pop(field, None)
+            else:
+                s[field] = val
+            _assert_full_parity({"scrolls": [s]})
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize("val_name,val", [item for item in _TYPE_VALUES if item[0] != "missing"])
-def test_scrolls_scalar_type_matrix(val_name, val):
-    _assert_full_parity({"scrolls": [val]})
+def test_scrolls_scalar_type_matrix():
+    for _val_name, val in _TYPE_VALUES:
+        if val is not _MISSING:
+            _assert_full_parity({"scrolls": [val]})
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")
-@pytest.mark.parametrize(
-    "field",
-    [
+def test_browser_type_matrix():
+    for field in (
         "screen_width",
         "screen_height",
         "max_touch_points",
@@ -145,16 +143,14 @@ def test_scrolls_scalar_type_matrix(val_name, val):
         "motion_variance",
         "webdriver",
         "touch_supported",
-    ],
-)
-@pytest.mark.parametrize("val_name,val", _TYPE_VALUES)
-def test_browser_type_matrix(field, val_name, val):
-    browser = {"screen_width": 1920, "screen_height": 1080, "touch_supported": False}
-    if val is _MISSING:
-        browser.pop(field, None)
-    else:
-        browser[field] = val
-    _assert_full_parity({"browser": browser, "mouse_movements": [{"x": 1.0, "y": 2.0, "t": 10.0}]})
+    ):
+        for _val_name, val in _TYPE_VALUES:
+            browser = {"screen_width": 1920, "screen_height": 1080, "touch_supported": False}
+            if val is _MISSING:
+                browser.pop(field, None)
+            else:
+                browser[field] = val
+            _assert_full_parity({"browser": browser, "mouse_movements": [{"x": 1.0, "y": 2.0, "t": 10.0}]})
 
 
 @pytest.mark.skipif(not feat_mod.HAS_RUST_CORE, reason="Rust core required for parity verification")

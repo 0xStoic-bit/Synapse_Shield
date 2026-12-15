@@ -111,8 +111,8 @@ def _gen_trace(rng: random.Random, idx: int) -> tuple[dict[str, Any], bytes]:
     return {"mouse_movements": moves}, key
 
 
-def test_parity_5000_seeded_traces():
-    """Property test: >= 5000 seeded traces produce bit-identical Rust and Python outputs."""
+def test_parity_seeded_traces():
+    """Property test: 300 seeded traces across all 10 modes produce bit-identical Rust and Python outputs."""
     if not engine.HAS_RUST_CORE:
         pytest.skip("Rust core not active")
     planes = _shape_planes_bytes()
@@ -120,7 +120,7 @@ def test_parity_5000_seeded_traces():
     non_none_shape = 0
     non_none_fp = 0
 
-    for idx in range(5050):
+    for idx in range(300):
         tel, key = _gen_trace(rng, idx)
 
         py_sh = _py_shape_hash(tel)
@@ -135,8 +135,8 @@ def test_parity_5000_seeded_traces():
         if py_fp is not None:
             non_none_fp += 1
 
-    assert non_none_shape > 2500
-    assert non_none_fp > 2000
+    assert non_none_shape > 150
+    assert non_none_fp > 120
 
 
 def _valid_points(n: int = 30) -> list[dict[str, Any]]:

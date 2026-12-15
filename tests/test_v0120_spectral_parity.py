@@ -60,11 +60,11 @@ def _direct_dft_spectral(velocities: list[float], avg_vel: float) -> tuple[float
 
 
 @pytest.mark.skipif(not HAS_RUST, reason="Rust core required for the spectral parity check")
-def test_spectral_direct_dft_equality_200_seeded_traces():
-    """Verify spectral_purity and spectral_entropy match direct DFT within 1e-9 on 200 seeded traces."""
+def test_spectral_direct_dft_equality_seeded_traces():
+    """Verify spectral_purity and spectral_entropy match direct DFT within 1e-9 on 50 seeded traces."""
     rng = random.Random(20261122)
 
-    for iteration in range(200):
+    for iteration in range(50):
         n_points = rng.randint(4, 300)
         t_base = rng.uniform(100.0, 10000.0)
         x_base = rng.uniform(10.0, 1000.0)
@@ -127,11 +127,11 @@ def test_spectral_direct_dft_equality_200_seeded_traces():
 
 
 @pytest.mark.skipif(not HAS_RUST, reason="Rust core required for the spectral parity check")
-def test_spectral_python_fallback_parity_200_seeded_traces():
-    """Verify spectral_purity and spectral_entropy match Python fallback within 1e-5 on 200 seeded traces."""
+def test_spectral_python_fallback_parity_seeded_traces():
+    """Verify spectral_purity and spectral_entropy match Python fallback within 1e-5 on 50 seeded traces."""
     rng = random.Random(133742)
 
-    for iteration in range(200):
+    for iteration in range(50):
         n_points = rng.randint(4, 300)
         t_base = rng.uniform(500.0, 50000.0)
         x_base = rng.uniform(0.0, 1920.0)

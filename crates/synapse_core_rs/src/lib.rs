@@ -343,16 +343,22 @@ fn parse_python_telemetry(telemetry: &Bound<'_, PyAny>) -> RawTelemetry {
                     if let Ok(item) = list.get_item(i) {
                         if let Ok(k_dict) = item.cast::<PyDict>() {
                             let mut t_opt = None;
+                            let mut down_res = None;
                             let mut has_non_finite = false;
                             for key_name in &["t", "down", "time"] {
                                 if let Ok(Some(val)) = k_dict.get_item(key_name) {
-                                    if let Ok(num) = val.extract::<f64>() {
-                                        if !num.is_finite() {
-                                            has_non_finite = true;
-                                            break;
-                                        }
-                                        if t_opt.is_none() {
-                                            t_opt = Some(num);
+                                    if !val.is_instance_of::<PyBool>() {
+                                        if let Ok(num) = val.extract::<f64>() {
+                                            if !num.is_finite() {
+                                                has_non_finite = true;
+                                                break;
+                                            }
+                                            if *key_name == "down" {
+                                                down_res = Some(num);
+                                            }
+                                            if t_opt.is_none() {
+                                                t_opt = Some(num);
+                                            }
                                         }
                                     }
                                 }
@@ -364,11 +370,15 @@ fn parse_python_telemetry(telemetry: &Bound<'_, PyAny>) -> RawTelemetry {
                             // Check up if present
                             let up_item = k_dict.get_item("up").ok().flatten();
                             let up_res = if let Some(uv) = up_item {
-                                if let Ok(uf) = uv.extract::<f64>() {
-                                    if !uf.is_finite() {
-                                        continue; // non-finite up drops keystroke!
+                                if !uv.is_instance_of::<PyBool>() {
+                                    if let Ok(uf) = uv.extract::<f64>() {
+                                        if !uf.is_finite() {
+                                            continue; // non-finite up drops keystroke!
+                                        }
+                                        Some(uf)
+                                    } else {
+                                        None
                                     }
-                                    Some(uf)
                                 } else {
                                     None
                                 }
@@ -379,11 +389,15 @@ fn parse_python_telemetry(telemetry: &Bound<'_, PyAny>) -> RawTelemetry {
                             // Check duration_ms if present
                             let dur_item = k_dict.get_item("duration_ms").ok().flatten();
                             let dur_res = if let Some(dv) = dur_item {
-                                if let Ok(df) = dv.extract::<f64>() {
-                                    if !df.is_finite() {
-                                        continue; // non-finite duration_ms drops keystroke!
+                                if !dv.is_instance_of::<PyBool>() {
+                                    if let Ok(df) = dv.extract::<f64>() {
+                                        if !df.is_finite() {
+                                            continue; // non-finite duration_ms drops keystroke!
+                                        }
+                                        Some(df)
+                                    } else {
+                                        None
                                     }
-                                    Some(df)
                                 } else {
                                     None
                                 }
@@ -407,6 +421,7 @@ fn parse_python_telemetry(telemetry: &Bound<'_, PyAny>) -> RawTelemetry {
 
                                 let flag = freq_digraph_flag(k_dict, true);
                                 if event_type.as_deref() == Some("up") {
+                                    let up_t = up_res.unwrap_or(t);
                                     let mut down_freq = flag;
                                     let down_t = if let Some(queue) = pending_downs.get_mut(&key_str) {
                                         if !queue.is_empty() {
@@ -422,14 +437,16 @@ fn parse_python_telemetry(telemetry: &Bound<'_, PyAny>) -> RawTelemetry {
                                         None
                                     };
 
-                                    let final_down = down_t.or_else(|| dur_res.map(|d| t - d));
+                                    let final_down = down_t
+                                        .or_else(|| dur_res.map(|d| up_t - d))
+                                        .or(down_res);
                                     if let Some(d_val) = final_down {
                                         if d_val.is_finite() {
                                             raw.keystrokes.push(KeyPoint { t: d_val });
                                             raw.detailed_keystrokes.push(DetailedKeystroke {
                                                 key: key_str,
                                                 down: d_val,
-                                                up: Some(t),
+                                                up: Some(up_t),
                                                 is_freq_digraph: down_freq,
                                             });
                                         }
@@ -545,7 +562,7 @@ fn is_rust_core_active() -> bool {
 
 #[pyfunction]
 fn get_core_version() -> &'static str {
-    "0.12.2-native-rust"
+    "0.12.3-native-rust"
 }
 
 #[pyfunction]

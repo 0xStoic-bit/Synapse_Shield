@@ -296,22 +296,48 @@ def get_proxy_header_setting() -> tuple[str, bool]:
     return DEFAULT_PROXY_HEADER, False
 
 
+def _split_unquoted(text: str, sep: str) -> list[str]:
+    """Split text on sep outside double-quoted strings, honoring backslash escapes."""
+    parts: list[str] = []
+    start = 0
+    in_quotes = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+        else:
+            if ch == '"':
+                in_quotes = True
+            elif ch == sep:
+                parts.append(text[start:idx])
+                start = idx + 1
+    parts.append(text[start:])
+    return parts
+
+
 def parse_forwarded_header(fwd_str: str) -> list[str]:
     """
     Parse RFC 7239 Forwarded header into a list of valid IP strings.
-    Strips quotes, brackets around IPv6, port numbers, and skips 'unknown' or obfuscated _ids.
+    Respects quoted-string values (delimiters inside quotes never start a new parameter/element),
+    strips quotes, brackets around IPv6, port numbers, and skips 'unknown' or obfuscated _ids.
     """
     if not fwd_str:
         return []
     ips: list[str] = []
-    elements = [elem.strip() for elem in fwd_str.split(",") if elem.strip()]
+    elements = [elem.strip() for elem in _split_unquoted(fwd_str, ",") if elem.strip()]
     for elem in elements:
-        for part in elem.split(";"):
+        for part in _split_unquoted(elem, ";"):
             part = part.strip()
             if part.lower().startswith("for="):
                 val = part[4:].strip().strip('"').strip("'").strip()
                 if not val or val.lower() == "unknown" or val.startswith("_"):
-                    continue
+                    break
                 if val.startswith("["):
                     idx = val.find("]")
                     candidate = val[1:idx] if idx != -1 else val.lstrip("[").rstrip("]")
@@ -322,6 +348,7 @@ def parse_forwarded_header(fwd_str: str) -> list[str]:
                 candidate = candidate.strip()
                 if _is_valid_ip(candidate):
                     ips.append(candidate)
+                break
     return ips
 
 
