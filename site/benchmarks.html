@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Benchmarks — Synapse Shield v0.12.4</title>
+  <meta
+    name="description"
+    content="Real-human false positive rates on SapiMouse and CMU keystroke datasets, whole-request latency in Rust SIMD, and known limits."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg-canvas: #05070b;
+      --bg-surface: #0b0f17;
+      --bg-elevated: #111824;
+      --border-subtle: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.32);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-emerald: #10b981;
+      --accent-emerald-soft: rgba(16, 185, 129, 0.14);
+      --accent-cyan: #38bdf8;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --max-w: 1120px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; color-scheme: dark; }
+    body {
+      margin: 0;
+      background-color: var(--bg-canvas);
+      background-image:
+        linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+      background-size: 48px 48px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    a:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 2px; }
+    .container { width: 100%; max-width: var(--max-w); margin: 0 auto; padding: 0 24px; }
+
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(12px);
+      background: rgba(5, 7, 11, 0.88);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 15px;
+    }
+
+    .brand-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-emerald-soft);
+      color: var(--accent-emerald);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--text-primary); }
+    @media (max-width: 780px) { .nav-links { display: none; } }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--accent-emerald);
+      color: #03150e;
+    }
+
+    .page-head { padding: 48px 0 28px; }
+    .kicker {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent-emerald);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 8px;
+    }
+
+    h1 { margin: 0 0 12px; font-size: clamp(1.8rem, 3.2vw, 2.5rem); letter-spacing: -0.02em; }
+    h2 { margin: 0 0 12px; font-size: 1.4rem; }
+    p { margin: 0 0 14px; color: var(--text-secondary); max-width: 72ch; }
+
+    .section {
+      padding: 36px 0;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--bg-elevated);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #e2e8f0;
+    }
+
+    .table-wrap { overflow-x: auto; margin-top: 14px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      font-size: 14px;
+    }
+
+    th {
+      text-align: left;
+      padding: 11px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+
+    td strong { color: var(--text-primary); }
+
+    .callout {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--accent-cyan);
+      border-radius: var(--radius-md);
+      padding: 16px 20px;
+      margin-top: 18px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    ul.limits {
+      margin: 14px 0 0;
+      padding-left: 20px;
+      color: var(--text-secondary);
+      display: grid;
+      gap: 10px;
+      max-width: 72ch;
+    }
+
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 28px 0;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px; }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="./index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+        <span>synapse-shield</span>
+        <span class="brand-badge">v0.12.4</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html">Overview</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./benchmarks.html" aria-current="page">Benchmarks</a>
+        <a href="./pro.html">Pro Demo</a>
+        <a href="https://github.com/0xStoic-bit/Synapse_Shield" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <a class="btn" href="./pro.html">Pro Kit ($5/mo)</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="page-head">
+      <div class="kicker">Methodology &amp; Results</div>
+      <h1>Benchmarks and Attack Tests</h1>
+      <p>
+        Human false positives are measured by replaying the public <strong>SapiMouse</strong> dataset (120 participants, real mouse recordings)
+        and the <strong>CMU keystroke</strong> dataset through the engine. Bot detection rates come from synthetic adversarial generators
+        (<code>synapse_shield.adversarial</code>); no labeled production bot traffic is claimed.
+      </p>
+    </section>
+
+    <section class="section">
+      <div class="kicker">Accuracy (v0.12.2+)</div>
+      <h2>Real-Human False Positives &amp; Short Bots</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Measurement</th>
+              <th>v0.12.1</th>
+              <th>v0.12.2+</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Synthetic short bots (3–10 points, n = 1,000) allowed without challenge</td>
+              <td>8.5%</td>
+              <td><strong>0%</strong></td>
+            </tr>
+            <tr>
+              <td>SapiMouse single movements of 3–10 points blocked (n = 2,628)</td>
+              <td>1.67%</td>
+              <td><strong>1.18%</strong></td>
+            </tr>
+            <tr>
+              <td>SapiMouse single movements of 3–10 points sent a PoW challenge</td>
+              <td>61.0%</td>
+              <td>61.8%</td>
+            </tr>
+            <tr>
+              <td>SapiMouse single movements, all lengths, blocked (n = 21,351)</td>
+              <td>2.64%</td>
+              <td>2.58%</td>
+            </tr>
+            <tr>
+              <td>SapiMouse 2 / 6 / 20-second windows blocked</td>
+              <td>2.3% / 0.97% / 0.46%</td>
+              <td>unchanged</td>
+            </tr>
+            <tr>
+              <td>CMU keystroke sessions blocked (n = 20,400)</td>
+              <td>0.034%</td>
+              <td>unchanged</td>
+            </tr>
+            <tr>
+              <td>Synthetic bot detection (float &amp; integer generators, n = 2,400)</td>
+              <td>100%</td>
+              <td>100%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>1D-CNN fix (v0.11.0):</strong> Earlier bundled weights trained on synthetic Gaussian noise blocked
+        <strong>19.0%</strong> of 6s and <strong>19.2%</strong> of 20s SapiMouse windows in production while local tests reported 1.4%.
+        Defaulting the 1D-CNN to <code>shadow</code> mode and ignoring implicit cwd weights dropped those to <strong>1.4%</strong> and <strong>0.5%</strong>.
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="kicker">Performance (v0.12.2+)</div>
+      <h2>Whole-Request Latency</h2>
+      <p>
+        Measures full <code>evaluate_synapse_request_sync</code> (valid token decode, nonce burn, replay fingerprint, behavioral scoring, SQLite write)
+        with the native Rust SIMD core loaded and CNN in shadow mode (800 runs after 100 warmup runs on Windows, Python 3.12).
+        Reproduce locally with <code>python scripts/measure_engine_latency.py --full-path --breakdown</code>.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Cursor Points</th>
+              <th>v0.12.1 (p50 / p95)</th>
+              <th>v0.12.2+ (p50 / p95)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>60 points</td>
+              <td>1.15 / 1.87 ms</td>
+              <td><strong>0.65 / 1.11 ms</strong></td>
+            </tr>
+            <tr>
+              <td>150 points</td>
+              <td>1.68 / 2.48 ms</td>
+              <td><strong>0.85 / 1.38 ms</strong></td>
+            </tr>
+            <tr>
+              <td>300 points (SDK max)</td>
+              <td>2.46 / 3.39 ms</td>
+              <td><strong>1.19 / 1.88 ms</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="kicker">Honest Scope</div>
+      <h2>Known Limits</h2>
+      <ul class="limits">
+        <li>Short humanised bots pass more often when Proof-of-Work is disabled; keep <code>SYNAPSE_SHORT_TRACE_CHALLENGE=1</code> on.</li>
+        <li>A bot replaying recorded human traces once each with slight noise looks human to kinematics and relies on rate limits and PoW cost (exact replays and repeated session shapes are blocked).</li>
+        <li>No labeled real touchpad, pathological-tremor, or production bot dataset is available yet.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Synapse Shield v0.12.4 · Source: docs/BENCHMARKS.md</span>
+      <span><a href="./index.html">Home</a> · <a href="./docs.html">Docs</a> · <a href="./pro.html">Pro Demo</a></span>
+    </div>
+  </footer>
+</body>
+</html>

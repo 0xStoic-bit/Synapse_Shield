@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Documentation — Synapse Shield v0.12.4</title>
+  <meta
+    name="description"
+    content="Quickstart, Python framework adapters, JavaScript SDKs, environment variables, and CLI tools for Synapse Shield."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg-canvas: #05070b;
+      --bg-surface: #0b0f17;
+      --bg-elevated: #111824;
+      --border-subtle: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.32);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-emerald: #10b981;
+      --accent-emerald-soft: rgba(16, 185, 129, 0.14);
+      --accent-cyan: #38bdf8;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --max-w: 1120px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; color-scheme: dark; }
+    body {
+      margin: 0;
+      background-color: var(--bg-canvas);
+      background-image:
+        linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+      background-size: 48px 48px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    a:focus-visible, button:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 2px; }
+
+    .container { width: 100%; max-width: var(--max-w); margin: 0 auto; padding: 0 24px; }
+
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(12px);
+      background: rgba(5, 7, 11, 0.88);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 15px;
+    }
+
+    .brand-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-emerald-soft);
+      color: var(--accent-emerald);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .nav-links a:hover, .nav-links a[aria-current="page"] { color: var(--text-primary); }
+    @media (max-width: 780px) { .nav-links { display: none; } }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--accent-emerald);
+      color: #03150e;
+    }
+
+    .docs-layout {
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      gap: 36px;
+      padding: 40px 0 72px;
+    }
+
+    @media (max-width: 860px) { .docs-layout { grid-template-columns: 1fr; } }
+
+    .sidebar {
+      position: sticky;
+      top: 88px;
+      align-self: start;
+      display: grid;
+      gap: 8px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    @media (max-width: 860px) { .sidebar { position: static; } }
+
+    .sidebar a {
+      padding: 6px 10px;
+      border-radius: 5px;
+      border-left: 2px solid transparent;
+    }
+
+    .sidebar a:hover {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border-left-color: var(--accent-emerald);
+    }
+
+    .doc-section {
+      padding-bottom: 42px;
+      margin-bottom: 42px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .doc-section:last-child { border-bottom: none; }
+
+    .kicker {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent-emerald);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 6px;
+    }
+
+    h1 { margin: 0 0 12px; font-size: clamp(1.8rem, 3vw, 2.4rem); letter-spacing: -0.02em; }
+    h2 { margin: 0 0 12px; font-size: 1.4rem; letter-spacing: -0.01em; }
+    h3 { margin: 22px 0 8px; font-size: 1.05rem; }
+    p { margin: 0 0 14px; color: var(--text-secondary); }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--bg-elevated);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #e2e8f0;
+    }
+
+    pre {
+      margin: 12px 0 18px;
+      padding: 16px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.65;
+      color: #e2e8f0;
+    }
+
+    pre code { background: transparent; padding: 0; font-size: inherit; }
+
+    .table-wrap { overflow-x: auto; margin-top: 14px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      font-size: 14px;
+    }
+
+    th {
+      text-align: left;
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+
+    @media (max-width: 720px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 16px;
+    }
+
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 28px 0;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px; }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="./index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+        <span>synapse-shield</span>
+        <span class="brand-badge">v0.12.4</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html">Overview</a>
+        <a href="./docs.html" aria-current="page">Docs</a>
+        <a href="./benchmarks.html">Benchmarks</a>
+        <a href="./pro.html">Pro Demo</a>
+        <a href="https://github.com/0xStoic-bit/Synapse_Shield" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <a class="btn" href="./pro.html">Pro Kit ($5/mo)</a>
+    </div>
+  </header>
+
+  <main class="container docs-layout">
+    <aside class="sidebar" aria-label="Documentation sections">
+      <a href="#install">Installation</a>
+      <a href="#adapters">Python Adapters</a>
+      <a href="#sdks">Frontend SDKs</a>
+      <a href="#config">Environment Config</a>
+      <a href="#cli">CLI Diagnostics</a>
+    </aside>
+
+    <div>
+      <section class="doc-section" id="install">
+        <div class="kicker">Quickstart</div>
+        <h1>Synapse Shield Documentation</h1>
+        <p>
+          Install the core package (ships prebuilt Rust SIMD wheels for Linux, macOS, Windows, and Alpine musllinux on Python 3.10–3.14).
+        </p>
+        <pre><code>pip install synapse-shield                 # Core + SQLite + ASGI/FastAPI helpers
+pip install "synapse-shield[redis]"        # Distributed Redis + SQLite fallback
+pip install "synapse-shield[litestar]"     # Litestar guard &amp; middleware
+pip install "synapse-shield[server]"       # Built-in FastAPI/Uvicorn server &amp; Cockpit</code></pre>
+      </section>
+
+      <section class="doc-section" id="adapters">
+        <div class="kicker">Backend Integration</div>
+        <h2>Python Framework Adapters</h2>
+        <p>
+          Start in <code>mode="shadow"</code> to observe scores without blocking traffic, then switch to <code>mode="enforce"</code>.
+          All 6 adapters share the same <code>SynapseDecision</code> status codes (<code>200</code>, <code>403</code>, <code>429</code>, <code>503</code>) and <code>Retry-After</code> headers.
+        </p>
+
+        <h3>FastAPI / Starlette</h3>
+        <pre><code>from fastapi import FastAPI
+from synapse_shield.middleware import SynapseShieldMiddleware
+
+app = FastAPI()
+app.add_middleware(
+    SynapseShieldMiddleware,
+    protected_paths=["/api/login", "/api/checkout"],
+    max_risk_score=50.0,
+    mode="shadow",
+)</code></pre>
+
+        <h3>Litestar (Guards + Middleware)</h3>
+        <pre><code>from litestar import Litestar, post
+from synapse_shield.litestar import SYNAPSE_EXCEPTION_HANDLERS, synapse_guard
+
+@post("/api/checkout", guards=[synapse_guard(max_risk_score=50.0, mode="enforce")])
+async def checkout(data: dict) -> dict:
+    return {"status": "ok"}
+
+app = Litestar(route_handlers=[checkout], exception_handlers=SYNAPSE_EXCEPTION_HANDLERS)</code></pre>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Django</h3>
+            <p>Add <code>synapse_shield.django.SynapseShieldDjangoMiddleware</code> to <code>MIDDLEWARE</code> and configure <code>SYNAPSE_PROTECTED_PATHS</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Flask / Sanic / Raw ASGI</h3>
+            <p>Wrap apps with <code>SynapseShieldFlask</code>, <code>register_synapse_middleware(app)</code>, or <code>SynapseShieldASGIMiddleware</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="doc-section" id="sdks">
+        <div class="kicker">Client Telemetry</div>
+        <h2>Frontend SDKs (Zero-PII)</h2>
+        <p>
+          Client SDKs record timing and kinematic derivatives only; typed characters are never sent.
+          On a <code>429</code> challenge, <code>protectFetch</code>, <code>submitProtected()</code>, and the Vue helper solve SHA-256 Proof-of-Work and retry automatically.
+        </p>
+        <pre><code>npm install synapse-shield-react   # React hook: useSynapseShield + submitProtected()
+npm install synapse-shield-vue     # Vue 3 composable + solvePow</code></pre>
+      </section>
+
+      <section class="doc-section" id="config">
+        <div class="kicker">Configuration</div>
+        <h2>Key Environment Variables</h2>
+        <p>Safe defaults apply on a single server. Set these for multi-worker or reverse-proxy deployments:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Variable</th>
+                <th>Default</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>SYNAPSE_SECRET_KEY</code></td>
+                <td>auto-generated file</td>
+                <td>HMAC signing key shared across all workers/pods.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_REDIS_URL</code></td>
+                <td>unset (SQLite WAL)</td>
+                <td>Shared nonces, strikes, bans, and fingerprints across pods.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_REDIS_CB_THRESHOLD</code></td>
+                <td><code>3</code></td>
+                <td>Consecutive Redis errors before opening circuit breaker to SQLite.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_REDIS_CB_COOLDOWN_SEC</code></td>
+                <td><code>5.0</code></td>
+                <td>Cooldown seconds before a single-flight half-open Redis probe.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_PROXY_HEADER</code></td>
+                <td><code>x-forwarded-for</code></td>
+                <td>Strict single header: <code>x-forwarded-for</code>, <code>forwarded</code>, <code>x-real-ip</code>, or <code>cf-connecting-ip</code>.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_TRUSTED_PROXIES</code></td>
+                <td><code>127.0.0.1,::1,localhost</code></td>
+                <td>IP/CIDR list allowed to supply forwarding headers.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_CNN_MODE</code></td>
+                <td><code>shadow</code></td>
+                <td><code>shadow</code> logs <code>ai_raw_score</code>; <code>enforce</code> applies custom trained weights.</td>
+              </tr>
+              <tr>
+                <td><code>SYNAPSE_PRIVACY_MODE</code></td>
+                <td><code>strict</code></td>
+                <td>Masks logged IPs (/24, /64) and coarsens User-Agent strings.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="doc-section" id="cli">
+        <div class="kicker">Operations</div>
+        <h2>CLI Tools</h2>
+        <pre><code>synapse-shield doctor      # Verify Rust SIMD core, weights, SQLite WAL, and proxy config
+synapse-shield benchmark   # Measure local kinematic + 1D-CNN + decision latency
+synapse-shield replay      # Replay recorded .json/.jsonl sessions offline for FPR/TPR
+synapse-shield test        # Smoke-test a running server against attack vectors</code></pre>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Synapse Shield v0.12.4 · MIT License</span>
+      <span><a href="./index.html">Home</a> · <a href="./benchmarks.html">Benchmarks</a> · <a href="./pro.html">Pro Demo</a></span>
+    </div>
+  </footer>
+</body>
+</html>
