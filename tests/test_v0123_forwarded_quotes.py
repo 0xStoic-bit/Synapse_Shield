@@ -28,9 +28,9 @@ def test_escaped_quote_inside_quoted_string_does_not_break_out() -> None:
     assert parse_forwarded_header(header) == ["198.51.100.5"]
 
 
-def test_unclosed_quote_does_not_parse_trailing_for() -> None:
+def test_unclosed_quote_rejects_whole_header() -> None:
     header = 'for=198.51.100.5;by="unclosed;for=203.0.113.99'
-    assert parse_forwarded_header(header) == ["198.51.100.5"]
+    assert parse_forwarded_header(header) == []
 
 
 def test_case_insensitive_for_and_quoted_ipv6_preserved() -> None:

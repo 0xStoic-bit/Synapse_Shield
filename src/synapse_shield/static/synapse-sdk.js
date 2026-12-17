@@ -1,5 +1,5 @@
 /**
- * Synapse Shield SDK v0.12.3 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
+ * Synapse Shield SDK v0.12.4 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
  * Next-Gen Open-Source Behavioral Biometrics & Bot Mitigation Engine (Desktop + Mobile SDK v2.0)
  */
 

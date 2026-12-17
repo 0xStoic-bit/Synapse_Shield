@@ -294,9 +294,14 @@ def test_b3_verify_and_consume_pow_preserves_bool_contract(tmp_path):
     salt = generate_pow_salt(client_ip=ip, difficulty=1)
     pow_nonce = _solve_pow(salt, diff=1)
 
-    # Invalid inputs -> plain False
+    # Invalid inputs -> plain False (pick a nonce guaranteed not to satisfy difficulty=1)
+    bad_nonce = next(
+        f"bad_{i}"
+        for i in range(100)
+        if not hashlib.sha256(f"{salt}:bad_{i}".encode()).hexdigest().startswith("0")
+    )
     assert verify_and_consume_pow("", pow_nonce, client_ip=ip) is False
-    assert verify_and_consume_pow(salt, "bad", client_ip=ip) is False
+    assert verify_and_consume_pow(salt, bad_nonce, client_ip=ip) is False
 
     # Outage -> still plain False on public bool API
     with patch.object(backend, "consume_nonce", return_value=NonceResult.UNAVAILABLE):

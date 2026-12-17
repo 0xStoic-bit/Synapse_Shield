@@ -296,8 +296,12 @@ def get_proxy_header_setting() -> tuple[str, bool]:
     return DEFAULT_PROXY_HEADER, False
 
 
-def _split_unquoted(text: str, sep: str) -> list[str]:
-    """Split text on sep outside double-quoted strings, honoring backslash escapes."""
+def _split_unquoted(text: str, sep: str) -> list[str] | None:
+    """Split text on sep outside double-quoted strings, honoring backslash escapes.
+
+    Returns None if the input ends with an unclosed double quote or dangling escape,
+    so callers fail closed instead of letting attacker input swallow trailing proxy hops.
+    """
     parts: list[str] = []
     start = 0
     in_quotes = False
@@ -317,26 +321,38 @@ def _split_unquoted(text: str, sep: str) -> list[str]:
             elif ch == sep:
                 parts.append(text[start:idx])
                 start = idx + 1
+    if in_quotes or escaped:
+        return None
     parts.append(text[start:])
     return parts
 
 
-def parse_forwarded_header(fwd_str: str) -> list[str]:
-    """
-    Parse RFC 7239 Forwarded header into a list of valid IP strings.
-    Respects quoted-string values (delimiters inside quotes never start a new parameter/element),
-    strips quotes, brackets around IPv6, port numbers, and skips 'unknown' or obfuscated _ids.
+def _parse_forwarded_hops(fwd_str: str) -> list[str | None]:
+    """Parse RFC 7239 Forwarded header into hop entries (IP string or None sentinel).
+
+    None marks an 'unknown', obfuscated ('_...'), or empty 'for=' hop so right-to-left
+    trusted-proxy walking stops instead of crossing into client-supplied entries.
+    Returns [] if the header is empty or has an unclosed quote / dangling escape.
     """
     if not fwd_str:
         return []
-    ips: list[str] = []
-    elements = [elem.strip() for elem in _split_unquoted(fwd_str, ",") if elem.strip()]
-    for elem in elements:
-        for part in _split_unquoted(elem, ";"):
+    raw_elements = _split_unquoted(fwd_str, ",")
+    if raw_elements is None:
+        return []
+    hops: list[str | None] = []
+    for raw_elem in raw_elements:
+        elem = raw_elem.strip()
+        if not elem:
+            continue
+        parts = _split_unquoted(elem, ";")
+        if parts is None:
+            return []
+        for part in parts:
             part = part.strip()
             if part.lower().startswith("for="):
                 val = part[4:].strip().strip('"').strip("'").strip()
                 if not val or val.lower() == "unknown" or val.startswith("_"):
+                    hops.append(None)
                     break
                 if val.startswith("["):
                     idx = val.find("]")
@@ -347,9 +363,19 @@ def parse_forwarded_header(fwd_str: str) -> list[str]:
                     candidate = val
                 candidate = candidate.strip()
                 if _is_valid_ip(candidate):
-                    ips.append(candidate)
+                    hops.append(candidate)
                 break
-    return ips
+    return hops
+
+
+def parse_forwarded_header(fwd_str: str) -> list[str]:
+    """
+    Parse RFC 7239 Forwarded header into a list of valid IP strings.
+    Respects quoted-string values (delimiters inside quotes never start a new parameter/element),
+    rejects unclosed quotes / dangling escapes, strips quotes, brackets around IPv6, port numbers,
+    and omits 'unknown' or obfuscated _ids.
+    """
+    return [hop for hop in _parse_forwarded_hops(fwd_str) if hop is not None]
 
 
 def _extract_proxy_headers(headers: Any) -> dict[str, str]:
@@ -439,12 +465,14 @@ def resolve_client_ip(
         fwd_val = header_dict.get("forwarded")
         if not fwd_val:
             return client_ip
-        ips = parse_forwarded_header(fwd_val)
-        for ip in reversed(ips):
-            if not _is_ip_in_trusted(ip, trusted_proxies):
-                return ip
-        if ips:
-            return ips[0]
+        hops = _parse_forwarded_hops(fwd_val)
+        for hop in reversed(hops):
+            if hop is None:
+                return client_ip
+            if not _is_ip_in_trusted(hop, trusted_proxies):
+                return hop
+        if hops and hops[0] is not None:
+            return hops[0]
         return client_ip
 
     else:  # "x-forwarded-for" (default)

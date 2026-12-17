@@ -16,11 +16,9 @@ if TYPE_CHECKING:
 
 try:
     from litestar.exceptions import HTTPException, NotAuthorizedException, PermissionDeniedException
-    from litestar.middleware.base import AbstractMiddleware
     LITESTAR_AVAILABLE = True
 except ImportError:
     LITESTAR_AVAILABLE = False
-    AbstractMiddleware = object
     class NotAuthorizedException(Exception):
         def __init__(self, detail: Any = None, *args: Any, **kwargs: Any) -> None:
             super().__init__(detail, *args)
@@ -182,7 +180,7 @@ def synapse_guard(
     return guard
 
 
-class LitestarSynapseMiddleware(AbstractMiddleware):
+class LitestarSynapseMiddleware:
     """
     Idiomatic Litestar application/router middleware.
 
@@ -217,7 +215,7 @@ class LitestarSynapseMiddleware(AbstractMiddleware):
             raise ImportError(
                 "Litestar is required to use LitestarSynapseMiddleware. Install it via 'pip install litestar'"
             )
-        super().__init__(app)
+        self.app = app
         self.protected_paths = protected_paths or []
         self.max_risk_score = max_risk_score
         self.accessibility_mode = accessibility_mode
