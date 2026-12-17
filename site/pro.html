@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synapse Shield Pro Kit — Interactive Shadow-to-Enforce Dashboard</title>
+  <meta
+    name="description"
+    content="Interactive preview of the Synapse Shield Pro Kit ($5/mo): Shadow-to-Enforce risk tuner, rule_codes breakdown, Redis circuit breaker telemetry, and 1-click IP unban."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg-canvas: #05070b;
+      --bg-surface: #0b0f17;
+      --bg-elevated: #111824;
+      --border-subtle: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.32);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-emerald: #10b981;
+      --accent-emerald-soft: rgba(16, 185, 129, 0.14);
+      --accent-cyan: #38bdf8;
+      --accent-cyan-soft: rgba(56, 189, 248, 0.12);
+      --accent-amber: #f59e0b;
+      --accent-amber-soft: rgba(245, 158, 11, 0.14);
+      --accent-red: #ef4444;
+      --accent-red-soft: rgba(239, 68, 68, 0.14);
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --max-w: 1160px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; color-scheme: dark; }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(ellipse 80% 45% at 50% -10%, rgba(56, 189, 248, 0.09), transparent),
+        linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+      background-size: 100% 100%, 48px 48px, 48px 48px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent-cyan);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Nav */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(12px);
+      background: rgba(5, 7, 11, 0.88);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 15px;
+    }
+
+    .brand-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-cyan-soft);
+      color: var(--accent-cyan);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .nav-links a:hover, .nav-links a[aria-current="page"] {
+      color: var(--text-primary);
+    }
+
+    @media (max-width: 780px) { .nav-links { display: none; } }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+
+    .btn-primary { background: var(--accent-emerald); color: #03150e; }
+    .btn-primary:hover { background: #34d399; }
+    .btn-secondary {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .btn-secondary:hover { background: #172030; }
+    .btn-danger-ghost {
+      background: var(--accent-red-soft);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.3);
+      min-height: 32px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    .btn-danger-ghost:hover { background: rgba(239, 68, 68, 0.24); }
+
+    /* Header */
+    .dash-header {
+      padding: 36px 0 20px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 20px;
+    }
+
+    .demo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-amber-soft);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      margin-bottom: 10px;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: clamp(1.6rem, 3vw, 2.2rem);
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+    }
+
+    .sub {
+      margin: 0;
+      color: var(--text-secondary);
+      max-width: 64ch;
+      font-size: 14px;
+    }
+
+    /* Controls Bar */
+    .controls-bar {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 16px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 20px;
+    }
+
+    .control-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .control-label {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .seg-btn {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 6px 12px;
+      min-height: 34px;
+      border-radius: 5px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      background: var(--accent-emerald-soft);
+      color: var(--accent-emerald);
+      border-color: rgba(16, 185, 129, 0.45);
+    }
+
+    select {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 7px 10px;
+      min-height: 34px;
+    }
+
+    .slider-control {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 260px;
+    }
+
+    .slider-control input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent-emerald);
+      cursor: pointer;
+    }
+
+    .mono-badge {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 5px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 520px) { .kpi-grid { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 18px;
+    }
+
+    .kpi-title {
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .kpi-num {
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 700;
+      margin: 6px 0 4px;
+    }
+
+    .kpi-foot {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Main Dashboard 2-Col */
+    .dash-grid {
+      display: grid;
+      grid-template-columns: 1.35fr 0.65fr;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    @media (max-width: 960px) { .dash-grid { grid-template-columns: 1fr; } }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .panel-head h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+
+    .chart-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    svg.chart {
+      width: 100%;
+      height: 220px;
+      display: block;
+    }
+
+    /* Rule Breakdown */
+    .rule-list {
+      display: grid;
+      gap: 11px;
+    }
+
+    .rule-row {
+      display: grid;
+      gap: 5px;
+    }
+
+    .rule-meta {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .rule-bar-track {
+      height: 7px;
+      background: var(--bg-elevated);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .rule-bar-fill {
+      height: 100%;
+      background: var(--accent-cyan);
+      border-radius: 999px;
+    }
+
+    /* Lower Grid: Circuit Breaker + Bans */
+    .lower-grid {
+      display: grid;
+      grid-template-columns: 0.85fr 1.15fr;
+      gap: 16px;
+      margin-bottom: 32px;
+    }
+
+    @media (max-width: 960px) { .lower-grid { grid-template-columns: 1fr; } }
+
+    .status-list {
+      display: grid;
+      gap: 10px;
+    }
+
+    .status-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+    }
+
+    .pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+    }
+
+    .pill-ok { background: var(--accent-emerald-soft); color: var(--accent-emerald); }
+    .pill-warn { background: var(--accent-amber-soft); color: #fcd34d; }
+    .pill-err { background: var(--accent-red-soft); color: #fca5a5; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th {
+      text-align: left;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    td {
+      padding: 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    td strong { color: var(--text-primary); }
+
+    /* Pro Setup Banner */
+    .pro-cta {
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(56, 189, 248, 0.06));
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 24px;
+      align-items: center;
+      margin-bottom: 48px;
+    }
+
+    @media (max-width: 860px) { .pro-cta { grid-template-columns: 1fr; } }
+
+    .pro-cta h2 { margin: 0 0 8px; font-size: 20px; }
+    .pro-cta p { margin: 0 0 18px; color: var(--text-secondary); font-size: 14px; }
+
+    pre.cli-box {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.65;
+      color: #e2e8f0;
+      overflow-x: auto;
+    }
+
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 28px 0;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 14px;
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="./index.html">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+        <span>synapse-shield</span>
+        <span class="brand-badge">PRO PREVIEW</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html">Overview</a>
+        <a href="./pro.html" aria-current="page">Pro Dashboard</a>
+        <a href="https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener noreferrer">Benchmarks</a>
+        <a href="https://github.com/0xStoic-bit/Synapse_Shield" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <a class="btn btn-primary" href="#get-pro">Early Access ($5/mo)</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="dash-header">
+      <div>
+        <div class="demo-pill">SIMULATED DEMO DATA · Interactive Pro Kit Preview</div>
+        <h1>Shadow-to-Enforce Control Plane</h1>
+        <p class="sub">
+          Preview how Synapse Shield Pro turns <code>shadow</code> mode logs into actionable threshold tuning,
+          <code>rule_codes</code> attribution, Redis circuit-breaker visibility, and 1-click IP quarantine management.
+        </p>
+      </div>
+    </section>
+
+    <!-- Controls -->
+    <section class="controls-bar" aria-label="Simulation controls">
+      <div class="control-group">
+        <span class="control-label">Window:</span>
+        <button class="seg-btn" type="button" data-win="15m" aria-pressed="false">15m</button>
+        <button class="seg-btn" type="button" data-win="1h" aria-pressed="true">1h</button>
+        <button class="seg-btn" type="button" data-win="24h" aria-pressed="false">24h</button>
+
+        <span class="control-label" style="margin-left: 10px;">Route:</span>
+        <select id="route-filter" aria-label="Filter by route">
+          <option value="all">All Protected Routes</option>
+          <option value="login">/api/login</option>
+          <option value="checkout">/api/checkout</option>
+          <option value="signup">/api/signup</option>
+        </select>
+      </div>
+
+      <div class="slider-control">
+        <label class="control-label" for="thresh-slider">max_risk_score:</label>
+        <input id="thresh-slider" type="range" min="35" max="80" step="5" value="50" />
+        <span class="mono-badge" id="thresh-readout">50</span>
+      </div>
+    </section>
+
+    <!-- KPI Cards -->
+    <section class="kpi-grid" aria-label="Projected outcomes">
+      <div class="panel">
+        <div class="kpi-title">Clean Allows</div>
+        <div class="kpi-num" id="kpi-allow" style="color: var(--accent-emerald);">84.2%</div>
+        <div class="kpi-foot" id="kpi-allow-sub">10,441 of 12,400 requests</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-title">429 PoW Challenges</div>
+        <div class="kpi-num" id="kpi-pow" style="color: var(--accent-amber);">11.6%</div>
+        <div class="kpi-foot" id="kpi-pow-sub">1,438 gray-area challenges</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-title">403 Hard Blocks</div>
+        <div class="kpi-num" id="kpi-block" style="color: var(--accent-red);">4.2%</div>
+        <div class="kpi-foot" id="kpi-block-sub">521 projected blocks</div>
+      </div>
+      <div class="panel">
+        <div class="kpi-title">Decision Latency</div>
+        <div class="kpi-num" id="kpi-lat" style="color: var(--accent-cyan);">0.68 ms</div>
+        <div class="kpi-foot">p50 Rust SIMD · p95 1.18 ms</div>
+      </div>
+    </section>
+
+    <!-- Chart + Rule Codes -->
+    <section class="dash-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Traffic Verdict Timeline (Shadow Projection)</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="dot" style="background: var(--accent-emerald);"></span>Allow</span>
+            <span class="legend-item"><span class="dot" style="background: var(--accent-amber);"></span>429 PoW</span>
+            <span class="legend-item"><span class="dot" style="background: var(--accent-red);"></span>403 Block</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg class="chart" id="timeline-svg" viewBox="0 0 640 200" role="img" aria-label="Traffic verdict timeline chart">
+            <g stroke="rgba(148,163,184,0.12)" stroke-width="1">
+              <line x1="0" y1="40" x2="640" y2="40" />
+              <line x1="0" y1="95" x2="640" y2="95" />
+              <line x1="0" y1="150" x2="640" y2="150" />
+            </g>
+            <path id="path-allow" fill="none" stroke="#10b981" stroke-width="2.5" />
+            <path id="path-pow" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5 4" />
+            <path id="path-block" fill="none" stroke="#ef4444" stroke-width="2.2" />
+          </svg>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Top Triggered <code>rule_codes</code></h2>
+        </div>
+        <div class="rule-list" id="rule-list"></div>
+      </div>
+    </section>
+
+    <!-- Circuit Breaker + Quarantined IPs -->
+    <section class="lower-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Storage &amp; Proxy Health</h2>
+          <button class="btn btn-secondary" id="toggle-outage" type="button" style="min-height: 32px; font-size: 12px;">
+            Simulate Redis Outage
+          </button>
+        </div>
+        <div class="status-list">
+          <div class="status-item">
+            <span>Redis Circuit Breaker</span>
+            <span class="pill pill-ok" id="cb-state">CLOSED (Healthy)</span>
+          </div>
+          <div class="status-item">
+            <span>Half-Open Probe Lock</span>
+            <span class="pill pill-ok" id="cb-probe">IDLE (Single-Flight Ready)</span>
+          </div>
+          <div class="status-item">
+            <span>503 NONCE_STORE_UNAVAILABLE</span>
+            <span class="mono-badge" id="err-503">0 / hr</span>
+          </div>
+          <div class="status-item">
+            <span>SYNAPSE_PROXY_HEADER</span>
+            <span class="pill pill-ok">forwarded (strict)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Active IP Quarantines (Demo)</h2>
+          <span class="control-label" id="ban-count">3 active bans</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Masked IP</th>
+                <th>Strikes</th>
+                <th>Top Rule</th>
+                <th>TTL</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="ban-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pro CTA -->
+    <section class="pro-cta" id="get-pro">
+      <div>
+        <div class="demo-pill" style="background: var(--accent-emerald-soft); color: var(--accent-emerald); border-color: rgba(16, 185, 129, 0.35);">
+          EARLY SUPPORTER · $5 / MONTH
+        </div>
+        <h2>Ship this dashboard next to your FastAPI or Litestar app.</h2>
+        <p>
+          Includes the pre-wired Docker Compose stack, Prometheus recording rules, Redis 503 outage alerts,
+          and Shadow-to-Enforce tuner UI. Core engine remains MIT open-source forever.
+        </p>
+        <div style="display: flex; flex-wrap: wrap; gap: 10px;">
+          <a class="btn btn-primary" href="https://github.com/0xStoic-bit/Synapse_Shield/issues/new?title=Pro%20Kit%20Early%20Access%20(%245%2Fmo)" target="_blank" rel="noopener noreferrer">
+            Request Pro Kit Access ($5/mo)
+          </a>
+          <a class="btn btn-secondary" href="./index.html">Back to Overview</a>
+        </div>
+      </div>
+
+      <pre class="cli-box"><code># 1. Keep the MIT core in your API
+pip install "synapse-shield[redis,metrics]"
+
+# 2. Point Pro Kit at your /metrics endpoint
+SYNAPSE_PRO_KEY=sk_live_...
+SYNAPSE_METRICS_URL=http://api:8000/metrics/prometheus
+docker compose up -d synapse-pro-panel</code></pre>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Synapse Shield v0.12.4 · Pro Kit Preview (Simulated Demo Data)</span>
+      <span><a href="./index.html">Home</a> · <a href="https://github.com/0xStoic-bit/Synapse_Shield" target="_blank" rel="noopener noreferrer">GitHub</a></span>
+    </div>
+  </footer>
+
+  <script>
+    const state = {
+      win: "1h",
+      route: "all",
+      threshold: 50,
+      outage: false,
+      bans: [
+        { ip: "198.51.100.x", strikes: 4, rule: "SHAPE_INVARIANCE", ttl: "48s" },
+        { ip: "203.0.113.x", strikes: 4, rule: "WEBDRIVER_SPOOF", ttl: "31s" },
+        { ip: "192.0.2.x", strikes: 5, rule: "NONCE_REPLAY", ttl: "19s" }
+      ]
+    };
+
+    const routeBase = {
+      all: { total: 12400, lat: 0.68, blockBase: 4.2, powBase: 11.6 },
+      login: { total: 5120, lat: 0.64, blockBase: 5.8, powBase: 13.2 },
+      checkout: { total: 3890, lat: 0.72, blockBase: 3.1, powBase: 9.4 },
+      signup: { total: 3390, lat: 0.69, blockBase: 4.9, powBase: 12.1 }
+    };
+
+    const winScale = { "15m": 0.27, "1h": 1, "24h": 21.4 };
+
+    const rulesData = [
+      { code: "SHORT_TRACE_CAPPED", pct: 34 },
+      { code: "SHAPE_INVARIANCE_BOT", pct: 26 },
+      { code: "TIMING_CONSTANT_TIMER", pct: 18 },
+      { code: "NONCE_REPLAY", pct: 12 },
+      { code: "WEBDRIVER_DETECTED", pct: 10 }
+    ];
+
+    function buildSvgPath(points) {
+      return points
+        .map((y, i) => `${i === 0 ? "M" : "L"} ${(i * (640 / (points.length - 1))).toFixed(1)} ${y.toFixed(1)}`)
+        .join(" ");
+    }
+
+    function render() {
+      const cfg = routeBase[state.route];
+      const total = Math.round(cfg.total * winScale[state.win]);
+      const delta = 50 - state.threshold;
+
+      const blockPct = Math.max(1.0, Math.min(22.0, cfg.blockBase + delta * 0.24));
+      const powPct = Math.max(3.0, Math.min(26.0, cfg.powBase + delta * 0.16));
+      const allowPct = Math.max(45.0, 100 - blockPct - powPct);
+
+      document.getElementById("thresh-readout").textContent = String(state.threshold);
+      document.getElementById("kpi-allow").textContent = `${allowPct.toFixed(1)}%`;
+      document.getElementById("kpi-pow").textContent = `${powPct.toFixed(1)}%`;
+      document.getElementById("kpi-block").textContent = `${blockPct.toFixed(1)}%`;
+      document.getElementById("kpi-lat").textContent = `${cfg.lat.toFixed(2)} ms`;
+
+      document.getElementById("kpi-allow-sub").textContent = `${Math.round(total * allowPct / 100).toLocaleString()} of ${total.toLocaleString()} requests`;
+      document.getElementById("kpi-pow-sub").textContent = `${Math.round(total * powPct / 100).toLocaleString()} gray-area challenges`;
+      document.getElementById("kpi-block-sub").textContent = `${Math.round(total * blockPct / 100).toLocaleString()} projected blocks`;
+
+      // Update SVG timeline
+      const seeds = [0, 3, -2, 5, 1, -4, 6, 2, -1, 4, 0, 2];
+      const allowPts = seeds.map((s) => 170 - (allowPct * 1.45) + s * 1.8);
+      const powPts = seeds.map((s) => 178 - (powPct * 3.1) - s * 1.6);
+      const blockPts = seeds.map((s) => 184 - (blockPct * 3.8) + s * 1.4);
+
+      document.getElementById("path-allow").setAttribute("d", buildSvgPath(allowPts));
+      document.getElementById("path-pow").setAttribute("d", buildSvgPath(powPts));
+      document.getElementById("path-block").setAttribute("d", buildSvgPath(blockPts));
+
+      // Rules
+      const ruleList = document.getElementById("rule-list");
+      ruleList.innerHTML = rulesData.map((r) => `
+        <div class="rule-row">
+          <div class="rule-meta">
+            <span>${r.code}</span>
+            <span>${r.pct}%</span>
+          </div>
+          <div class="rule-bar-track">
+            <div class="rule-bar-fill" style="width: ${r.pct}%;"></div>
+          </div>
+        </div>
+      `).join("");
+
+      // Circuit breaker state
+      const cbState = document.getElementById("cb-state");
+      const cbProbe = document.getElementById("cb-probe");
+      const err503 = document.getElementById("err-503");
+      const outageBtn = document.getElementById("toggle-outage");
+
+      if (state.outage) {
+        cbState.className = "pill pill-err";
+        cbState.textContent = "OPEN -> SQLite Fallback";
+        cbProbe.className = "pill pill-warn";
+        cbProbe.textContent = "1 IN-FLIGHT PROBE (5s Cooldown)";
+        err503.textContent = "14 / hr (Retry-After: 1)";
+        outageBtn.textContent = "Restore Redis";
+      } else {
+        cbState.className = "pill pill-ok";
+        cbState.textContent = "CLOSED (Healthy)";
+        cbProbe.className = "pill pill-ok";
+        cbProbe.textContent = "IDLE (Single-Flight Ready)";
+        err503.textContent = "0 / hr";
+        outageBtn.textContent = "Simulate Redis Outage";
+      }
+
+      // Bans
+      const tbody = document.getElementById("ban-tbody");
+      document.getElementById("ban-count").textContent = `${state.bans.length} active bans`;
+      if (state.bans.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5">No active IP bans in demo window.</td></tr>`;
+      } else {
+        tbody.innerHTML = state.bans.map((b, idx) => `
+          <tr>
+            <td><strong>${b.ip}</strong></td>
+            <td>${b.strikes}/4</td>
+            <td>${b.rule}</td>
+            <td>${b.ttl}</td>
+            <td><button class="btn btn-danger-ghost" type="button" data-unban="${idx}">Unban</button></td>
+          </tr>
+        `).join("");
+      }
+    }
+
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.win = btn.dataset.win;
+        document.querySelectorAll(".seg-btn").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        render();
+      });
+    });
+
+    document.getElementById("route-filter").addEventListener("change", (e) => {
+      state.route = e.target.value;
+      render();
+    });
+
+    document.getElementById("thresh-slider").addEventListener("input", (e) => {
+      state.threshold = Number(e.target.value);
+      render();
+    });
+
+    document.getElementById("toggle-outage").addEventListener("click", () => {
+      state.outage = !state.outage;
+      render();
+    });
+
+    document.getElementById("ban-tbody").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-unban]");
+      if (!btn) return;
+      state.bans.splice(Number(btn.dataset.unban), 1);
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
