@@ -298,7 +298,7 @@ def test_b3_verify_and_consume_pow_preserves_bool_contract(tmp_path):
     bad_nonce = next(
         f"bad_{i}"
         for i in range(100)
-        if not hashlib.sha256(f"{salt}:bad_{i}".encode()).hexdigest().startswith("0")
+        if not hashlib.sha256(f"{salt}bad_{i}".encode()).hexdigest().startswith("0")
     )
     assert verify_and_consume_pow("", pow_nonce, client_ip=ip) is False
     assert verify_and_consume_pow(salt, bad_nonce, client_ip=ip) is False
