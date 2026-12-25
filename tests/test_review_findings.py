@@ -228,11 +228,14 @@ def test_litestar_middleware_builds_its_asgi_handler_once():
 
 
 def _litestar_app(guard):
+    from typing import Annotated
+
     from litestar import Litestar, post
+    from litestar.params import Body
     from litestar.testing import TestClient
 
     @post("/g", guards=[guard], sync_to_thread=False)
-    def handler(data: dict) -> dict:
+    def handler(data: Annotated[dict, Body()]) -> dict:
         return {"ok": True}
 
     return TestClient(Litestar([handler]))

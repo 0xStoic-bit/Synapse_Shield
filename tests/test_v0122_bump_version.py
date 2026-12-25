@@ -28,6 +28,10 @@ VERSIONED_FILES = [
     "src/synapse_shield/static/index.html",
     "crates/synapse_core_rs/src/lib.rs",
     "src/synapse_shield/live_attacker.py",
+    "site/index.html",
+    "site/docs.html",
+    "site/benchmarks.html",
+    "site/pro.html",
 ]
 
 
@@ -74,7 +78,7 @@ def test_bump_version_preserves_lf_and_crlf_and_only_changes_version(tmp_path: P
     before[lf_rel] = lf_bytes
     before[crlf_rel] = crlf_bytes
     old_ver = _current_repo_version()
-    new_ver = "0.12.2"
+    new_ver = "0.99.9"
 
     # Sanity-check our fixture has both LF and CRLF files.
     assert b"\r\n" not in before["src/synapse_shield/static/synapse-sdk.js"]

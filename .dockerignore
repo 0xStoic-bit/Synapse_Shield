@@ -4,16 +4,20 @@
 .github
 .agents
 
-# Python Caches & Virtual Environments
+# Python Caches, Native Binaries & Rust Build Artifacts
 __pycache__
 *.py[cod]
 *$py.class
 *.egg-info
+*.pyd
+*.dll
 .venv*
 venv*
 env*
 build
 dist
+target/
+crates/*/target/
 
 # Testing & Linting
 .pytest_cache

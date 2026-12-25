@@ -26,32 +26,17 @@ from collections import OrderedDict
 
 from synapse_shield._version import __version__
 from synapse_shield.core import (
-    TRAJECTORY_REPLAY_REASON,
-    TRAJECTORY_REPLAY_THREAT,
-    anonymize_ip,
-    counts_as_ip_strike,
-    invariance_scopes,
-    pow_challenge_difficulty,
-    pow_solved_discount,
-    get_trusted_proxies,
-    ip_shape_session_id,
-    is_trajectory_replay,
-    record_ip_shape_history,
-    record_session_history,
-    resolve_client_ip,
     SECRET_KEY,
+    _evaluate_synapse_request_sync_inner,
+    anonymize_ip,
+    get_trusted_proxies,
+    resolve_client_ip,
 )
 from synapse_shield.engine import analyze_behavior
 from synapse_shield import metrics as prom
 from synapse_shield.privacy import sanitize_keystrokes
-from synapse_shield.storage import client_strike_key, get_storage
-from synapse_shield.tokens import (
-    NONCE_STORE_UNAVAILABLE,
-    _verify_and_consume_pow_result,
-    generate_challenge,
-    generate_pow_salt,
-    verify_and_consume_token,
-)
+from synapse_shield.storage import get_storage
+from synapse_shield.tokens import generate_challenge
 
 logger = logging.getLogger("synapse_shield.main")
 
@@ -680,8 +665,8 @@ async def get_challenge(request: Request):
     return generate_challenge(client_ip=ip, user_agent=ua)
 
 
-def _nonce_store_unavailable_response(path: str = "token") -> JSONResponse:
-    if prom.METRICS_ENABLED and prom.synapse_nonce_store_unavailable_total is not None:
+def _nonce_store_unavailable_response(path: str = "token", *, count_metric: bool = True) -> JSONResponse:
+    if count_metric and prom.METRICS_ENABLED and prom.synapse_nonce_store_unavailable_total is not None:
         prom.synapse_nonce_store_unavailable_total.labels(path=path).inc()
     return JSONResponse(
         status_code=503,
@@ -719,12 +704,7 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=413, detail="Payload Too Large: Maximum allowed size is 256 KB")
 
     ip = get_client_ip(request)
-
-    if await asyncio.to_thread(is_ip_banned, ip):
-        raise HTTPException(status_code=403, detail="IP address temporarily banned due to suspicious activity.")
-
     user_agent = request.headers.get("user-agent", "Unknown")
-    client_key = client_strike_key(ip, user_agent)
 
     try:
         body = json.loads(raw_body)
@@ -735,219 +715,122 @@ async def score_telemetry(request: Request, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     # Same token / PoW transport as every framework adapter: JSON body or X-Synapse-* headers.
-    token = body.get("token") or request.headers.get("x-synapse-token")
-    if not token:
+    token = body.get("token") or body.get("synapse_token") or request.headers.get("x-synapse-token")
+    pow_nonce = body.get("pow_nonce") or request.headers.get("x-synapse-pow-nonce")
+    pow_salt = body.get("pow_salt") or request.headers.get("x-synapse-pow-salt")
+
+    # Delegate the entire cryptographic, DoS, gray-area PoW, trajectory-replay and strike pipeline to core.py.
+    # Deliberate policy difference preserved via enable_pow=True: the reference server always challenges gray-area
+    # scores (35 <= score < 55, no hard violation), while framework adapters default to SYNAPSE_ENABLE_POW.
+    decision = await asyncio.to_thread(
+        _evaluate_synapse_request_sync_inner,
+        client_ip=ip,
+        user_agent=user_agent,
+        token=token,
+        max_risk_score=50.0,
+        accessibility_mode=False,
+        mode="enforce",
+        pow_nonce=str(pow_nonce) if pow_nonce else None,
+        pow_salt=str(pow_salt) if pow_salt else None,
+        enable_pow=True,
+        _storage=get_storage(),
+        _analyze_fn=analyze_behavior,
+    )
+
+    stage = decision.decision_stage
+
+    if stage == "ip_banned":
+        raise HTTPException(status_code=403, detail="IP address temporarily banned due to suspicious activity.")
+
+    if stage == "missing_token":
         raise HTTPException(status_code=403, detail="[Synapse Shield] Missing token.")
 
-    # 1. Kriptografik Token Varsa Doğrula
-    is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=ip, user_agent=user_agent)
-    if not is_valid:
-        # Süresi dolan token: Kullanıcıyı banlama, token yenileme iste (False Positive Engeli)
-        if reason == "TOKEN_EXPIRED":
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "token_expired",
-                    "decision": "error",
-                    "code": "EXPIRED",
-                    "error": "Token expired, please refresh challenge.",
-                    "bot_score": 0.0,
-                    "classification": "Unknown",
-                    "threat_type": "EXPIRED_CHALLENGE",
-                },
-            )
-        if reason == "NONCE_STORE_UNAVAILABLE":
-            try:
-                max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
-                recent_count = await asyncio.to_thread(get_storage().record_and_get_request_count, ip, 10)
-                if recent_count > max_10s_limit:
-                    await asyncio.to_thread(
-                        ban_ip, ip, 15, "Extreme request frequency (DoS/Brute-force protection)"
-                    )
-                    raise HTTPException(
-                        status_code=403,
-                        detail="IP address banned due to extreme request frequency.",
-                    )
-            except HTTPException:
-                raise
-            except Exception as e:
-                logger.warning("Failed to record 503 request count (%s)", e)
-            return _nonce_store_unavailable_response(path="token")
-        # Replay / sahte / bozuk / relay token: yalnızca IP düzeyindeki 4-vuruş ban sayacına yazılır.
-        # Cihaz (IP+UA) +50 cezası VERİLMEZ: SDK ağ-hatası retry'ı veya çift tıklama aynı token'ı yeniden
-        # gönderir; o istek reddedilir (replay) ama gerçek kullanıcının sonraki temiz isteği cezasız kalır.
-        # Cihaz cezası yalnızca davranışsal Bot kararından gelir (aşağıda). core.py ile aynı.
-        record_ip_decision(ip, is_bot=True)
-        if "Token Relay" in reason or "Binding Mismatch" in reason:
-            threat_type = "TOKEN_RELAY_ATTACK"
-        else:
-            threat_type = "REPLAY_ATTACK"
-            if prom.METRICS_ENABLED and prom.synapse_replays_detected_total is not None:
-                prom.synapse_replays_detected_total.inc()
+    if stage == "dos_banned":
+        raise HTTPException(status_code=403, detail="IP address banned due to extreme request frequency.")
+
+    if stage == "nonce_unavailable":
+        # core.py already incremented synapse_nonce_store_unavailable_total for token / pow path.
+        return _nonce_store_unavailable_response(count_metric=False)
+
+    if stage == "token_expired":
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "token_expired",
+                "decision": "error",
+                "code": "EXPIRED",
+                "error": "Token expired, please refresh challenge.",
+                "bot_score": 0.0,
+                "classification": "Unknown",
+                "threat_type": "EXPIRED_CHALLENGE",
+            },
+        )
+
+    if stage == "token_error":
+        raw_reason = (decision.details or {}).get("raw_reason") or (
+            decision.reasons[0].removeprefix("TOKEN_") if decision.reasons else "Invalid token"
+        )
+        threat_type = decision.threat_type or "REPLAY_ATTACK"
         _count_request("block", "Bot")
-        background_tasks.add_task(save_log, ip, user_agent, 100.0, "Bot", threat_type, [reason], {}, {})
-        background_tasks.add_task(asyncio.to_thread, send_webhook_notification, ip, threat_type, 100.0, [reason])
+        background_tasks.add_task(save_log, ip, user_agent, 100.0, "Bot", threat_type, [raw_reason], {}, {})
+        background_tasks.add_task(asyncio.to_thread, send_webhook_notification, ip, threat_type, 100.0, [raw_reason])
         return {
             "status": "blocked",
             "decision": "block",
             "bot_score": 100.0,
             "classification": "Bot",
             "threat_type": threat_type,
-            "reasons": [reason],
+            "reasons": [raw_reason],
             "details": {"threat_type": threat_type},
         }
 
-    # Atomik kayan pencere istek sayımı (Race condition koruması)
-    recent_count = await asyncio.to_thread(get_storage().record_and_get_request_count, ip, 10)
-    # Same knob as core.py (SDK/middleware path) so both entry points share one threshold.
-    max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
-    if recent_count > max_10s_limit:
-        ban_ip(ip, 15, "Extreme request frequency (DoS/Brute-force protection)")
-        raise HTTPException(status_code=403, detail="IP address banned due to extreme request frequency.")
+    if stage == "challenge":
+        chal_data = decision.challenge_data or {}
+        _count_request("challenge", "Unknown")
+        return {
+            "status": "challenge_required",
+            "decision": "challenge",
+            "pow_difficulty": chal_data.get("pow_difficulty", 4),
+            "pow_salt": chal_data.get("pow_salt", ""),
+        }
 
-    pow_nonce = body.get("pow_nonce") or request.headers.get("x-synapse-pow-nonce")
-    pow_salt = body.get("pow_salt") or request.headers.get("x-synapse-pow-salt")
-
-    # Son 60 saniyedeki bot kararları: +50 ceza IP+UA (cihaz) anahtarına göre uygulanır, IP'ye göre değil.
-    # Aynı CGNAT/Eduroam IP'sindeki tek bir botun kararı diğer cihazları cezalandırmaz; IP düzeyindeki
-    # 4 vuruş / 60 sn ban'ı (record_bot_strike) IP başına saymaya devam eder.
-    strike_count = await asyncio.to_thread(get_storage().get_client_strike_count, client_key, 60)
-    is_ip_penalized = strike_count >= 1
-
-    # Same session key as core.py: IP + User-Agent hash, so users behind one CGNAT/Eduroam address do not
-    # share (and poison) each other's behavioural history.
-    ua_hash = hashlib.sha256((user_agent or "unknown_ua").encode("utf-8")).hexdigest()[:16]
-    session_id = f"ip_{ip}_{ua_hash}"
-    session_history = await asyncio.to_thread(get_storage().get_session_telemetries, session_id, 300)
-    # #39-C IP-only şekil geçmişi (core.py ile aynı): UA döndürmek yeni bir IP+UA oturumu açar, IP geçmişini değil.
-    ip_session_id = ip_shape_session_id(ip)
-    ip_history = await asyncio.to_thread(get_storage().get_session_telemetries, ip_session_id, 300)
-
-    def _run_inference():
-        t0 = time.perf_counter()
-        result = analyze_behavior(
-            telemetry, recent_count, is_ip_penalized, False, session_history, ip_history=ip_history
-        )
-        if prom.METRICS_ENABLED and prom.synapse_inference_latency_seconds is not None:
-            prom.synapse_inference_latency_seconds.observe(time.perf_counter() - t0)
-        return result
-
-    bot_score, classification, reasons, details = await asyncio.to_thread(_run_inference)
-    threat_type = details.get("threat_type", "CLEAN_HUMAN" if classification == "Human" else "UNKNOWN_ANOMALY")
-
-    feat = details.get("features", {}) if isinstance(details, dict) else {}
-    total_interactive_events = feat.get("total_interactive_events",
-        feat.get("mouse_points", 0) + feat.get("key_count", 0) + feat.get("touch_event_count", 0) + feat.get("click_count", 0)
+    # Final allow / block verdict (core.py already recorded session/IP history, strikes, and synapse_requests_total).
+    details = decision.details if isinstance(decision.details, dict) else {}
+    is_bot = not decision.allowed
+    classification = "Bot" if is_bot else decision.classification
+    threat_type = decision.threat_type or details.get(
+        "threat_type", "CLEAN_HUMAN" if classification == "Human" else "UNKNOWN_ANOMALY"
     )
-    mouse_points = feat.get("mouse_points", 0)
-    is_stealth = feat.get("is_stealth_automation", False) or (threat_type == "STEALTH_AUTOMATION")
-    has_invariance, ip_shape_invariance = invariance_scopes(reasons, threat_type)
-    # IP-only şekil eşleşmesi (core.py ile aynı): isteği bloklar ama sert ihlal / IP vuruşu değildir.
-    if ip_shape_invariance and classification != "Bot":
-        classification = "Bot"
-        bot_score = max(bot_score, 70.0)
-        threat_type = "SESSION_INVARIANCE_BOT"
-    # Yetersiz kanıt segmentleri (core.py ile aynı): klavye-only ve kısa iz kapısı -> PoW zorluk 5, indirim -10.
-    insufficient_evidence = (
-        mouse_points == 0 and feat.get("key_count", 0) >= 3 and not feat.get("touch_supported", False)
-    ) or bool(details.get("short_trace_gated", False))
-
-    hard_bot_violation = (
-        total_interactive_events == 0
-        or (1 <= mouse_points <= 2 and not feat.get("touch_supported", False))
-        or is_stealth
-        or has_invariance
-    )
-
-    # Proof of Work (Smart Challenge) for Gray Area - Daraltılmış aralık ve Sert İhlal Vetosu
-    # BİLİNÇLİ POLİTİKA FARKI (main.py <-> core.py): bu referans sunucu gri alanda (35 <= skor < 55, sert
-    # ihlal yok) HER ZAMAN PoW challenge döner. Framework adaptörleri (core.evaluate_synapse_request_sync)
-    # ise varsayılan enable_pow=False (SYNAPSE_ENABLE_POW) ile çalışır: orada gri alan, skor max_risk_score
-    # (50) altındaysa allow, üstündeyse block olur (klavye-only oturumlar hariç; onlara challenge zorunlu).
-    # Sonuç: aynı +50 cezalı (penalized) oturum burada "challenge", middleware'de "block" alabilir.
-    # Middleware'de aynı davranış için: SYNAPSE_ENABLE_POW=1 (veya enable_pow=True).
-    if (35.0 <= bot_score < 55.0) and not hard_bot_violation and not ip_shape_invariance:
-        is_pow_valid = False
-        if pow_nonce and pow_salt:
-            is_pow_valid, pow_reason = _verify_and_consume_pow_result(
-                pow_salt, str(pow_nonce), client_ip=ip
-            )
-            if pow_reason == NONCE_STORE_UNAVAILABLE:
-                return _nonce_store_unavailable_response(path="pow")
-
-        if is_pow_valid:
-            bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))
-            classification = "Human"
-            threat_type = "CLEAN_HUMAN"
-            reasons.append("Gray area PoW Challenge successfully solved (Risk reduced).")
-        else:
-            # Risk-adaptive difficulty, identical to core.py: the closer to the block threshold, the harder.
-            pow_diff = pow_challenge_difficulty(bot_score, insufficient_evidence)
-            _count_request("challenge", "Unknown")
-            return {
-                "status": "challenge_required",
-                "decision": "challenge",
-                "pow_difficulty": pow_diff,
-                "pow_salt": generate_pow_salt(client_ip=ip, difficulty=pow_diff),
-            }
-
-    # Yörünge replay'i (#39-A, core.py ile aynı): parmak izi YALNIZCA allow kararında tüketilir; 429 challenge,
-    # EXPIRED ve block tüketmez, böylece SDK'nın aynı (zamanı kaydırılmış) olayları yeni token ile yeniden
-    # gönderdiği retry yolları replay sayılmaz. TTL içinde tekrar -> block; token replay'i gibi yalnızca IP
-    # 4-vuruş sayacına yazılır, cihaz +50 cezası verilmez.
-    trajectory_replay = False
-    if classification != "Bot" and await asyncio.to_thread(is_trajectory_replay, get_storage(), telemetry):
-        trajectory_replay = True
-        bot_score = 100.0
-        classification = "Bot"
-        threat_type = TRAJECTORY_REPLAY_THREAT
-        reasons.append(TRAJECTORY_REPLAY_REASON)
-        if isinstance(details, dict):
-            details["threat_type"] = TRAJECTORY_REPLAY_THREAT
-
-    # Atomik ceza takibi: her Bot kararı cihaz (+50) cezası verir; IP ban sayacına yalnızca sert ihlal veya
-    # skor >= IP_STRIKE_MIN_SCORE olan kararlar yazılır (CGNAT arkasındaki insanların sınırdaki yanlış Bot
-    # kararları ortak IP'yi kilitlemesin). core.py ile aynı kural.
-    record_ip_decision(
-        ip,
-        is_bot=(classification == "Bot"),
-        client_key=None if trajectory_replay else client_key,
-        ip_strike=True if trajectory_replay else counts_as_ip_strike(bot_score, hard_bot_violation),
-    )
-
-    # IP-only şekil geçmişi yalnızca ALLOW kararlarında yazılır (core.py ile aynı; CGNAT zehirlemesine karşı).
-    if classification != "Bot":
-        background_tasks.add_task(record_ip_shape_history, get_storage(), ip_session_id, details)
-    # IP+UA oturum geçmişi her nihai kararda yazılır, ok = allow etiketiyle (#3G, core.record_session_history ile aynı).
-    background_tasks.add_task(record_session_history, get_storage(), session_id, details, classification != "Bot")
 
     background_tasks.add_task(
         save_log,
         ip,
         user_agent,
-        bot_score,
+        decision.bot_score,
         classification,
         threat_type,
-        reasons,
+        decision.reasons,
         details.get("features", {}),
-        telemetry,
+        decision.telemetry or {},
     )
 
-    if classification == "Bot":
-        background_tasks.add_task(manager.broadcast, f"[BOT {bot_score:.1f}%] -> {threat_type} (IP: {mask_ip(ip)})")
-        background_tasks.add_task(asyncio.to_thread, send_webhook_notification, ip, threat_type, bot_score, reasons)
-
-    _count_request("block" if classification == "Bot" else "allow", classification)
+    if is_bot:
+        background_tasks.add_task(
+            manager.broadcast, f"[BOT {decision.bot_score:.1f}%] -> {threat_type} (IP: {mask_ip(ip)})"
+        )
+        background_tasks.add_task(
+            asyncio.to_thread, send_webhook_notification, ip, threat_type, decision.bot_score, decision.reasons
+        )
 
     # `status` only says the request was scored ("success" even for a bot, kept for backward
     # compatibility). `decision` is the verdict integrators should branch on.
     return {
         "status": "success",
-        "decision": "block" if classification == "Bot" else "allow",
-        "bot_score": bot_score,
+        "decision": "block" if is_bot else "allow",
+        "bot_score": decision.bot_score,
         "classification": classification,
         "threat_type": threat_type,
-        "reasons": reasons,
+        "reasons": decision.reasons,
         "details": details,
     }
 

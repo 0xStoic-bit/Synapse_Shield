@@ -164,6 +164,20 @@ def bump_version(new_version: str, root: Path | str = ".") -> int:
     except FileNotFoundError:
         pass
 
+    # 10. site/*.html (GitHub Pages)
+    def _update_site_html(c: str) -> str:
+        c = re.sub(r'(<span class="brand-badge">v)[0-9\.]+(</span>)', rf"\g<1>{new_version}\2", c)
+        c = re.sub(r"(Synapse Shield v)[0-9\.]+", rf"\g<1>{new_version}", c)
+        c = re.sub(r"(v0\.12\.2 – v)[0-9\.]+", rf"\g<1>{new_version}", c)
+        return c
+
+    for site_rel in ["site/index.html", "site/docs.html", "site/benchmarks.html", "site/pro.html"]:
+        try:
+            _update_file(root_path / site_rel, _update_site_html)
+            print(f"✔ {site_rel} -> {new_version}")
+        except FileNotFoundError:
+            pass
+
     print(f"\n🚀 Sürüm senkronizasyonu tamamlandı: v{new_version}")
     return 0
 

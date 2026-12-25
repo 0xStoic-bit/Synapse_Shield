@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -573,7 +574,19 @@ assert dec.status_code == 403
 assert features.extract_features({{"mouse_movements": []}})["mouse_points"] == 0
 assert fingerprint.trajectory_fingerprint({{"mouse_movements": []}}) is None
 """
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    existing_py_path = os.environ.get("PYTHONPATH", "")
+    child_env = {
+        **os.environ,
+        "PYTHONPATH": f"{src_dir}{os.pathsep}{existing_py_path}" if existing_py_path else src_dir,
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=child_env,
+    )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
 
 

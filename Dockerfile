@@ -1,31 +1,38 @@
-FROM python:3.12-slim
+# Stage 1: Build the native Rust PyO3 (abi3-py310) wheel from local source
+FROM rust:1-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir "maturin>=1.5,<2.0"
+
+WORKDIR /build
+
+COPY pyproject.toml README.md LICENSE /build/
+COPY crates/ /build/crates/
+COPY src/ /build/src/
+
+RUN /opt/venv/bin/maturin build --release --locked --out /wheels -i /opt/venv/bin/python
+
+# Stage 2: Minimal Python runtime image (no Rust compiler toolchain)
+FROM python:3.12-slim-bookworm
 
 WORKDIR /app
 
-# Install dependencies required for building some python packages if necessary
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt /app/
+COPY --from=builder /wheels/*.whl /wheels/
 
-# Install python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir /wheels/*.whl \
+    && rm -rf /wheels
 
-# Copy the application code
-COPY src/ /app/src/
-COPY pyproject.toml /app/
-COPY README.md /app/
+ENV PYTHONUNBUFFERED=1 \
+    SYNAPSE_DB_PATH=/app/data/synapse_shield.db \
+    SYNAPSE_DATASET_PATH=/app/data/synapse_dataset.db
 
-# Install the package itself
-RUN pip install -e .
-
-# Set environment variables
-ENV PYTHONUNBUFFERED=1
-ENV SYNAPSE_DB_PATH=/app/data/synapse_shield.db
-ENV SYNAPSE_DATASET_PATH=/app/data/synapse_dataset.db
-ENV PYTHONPATH=/app/src
-
-# Create data directory for SQLite databases
 RUN mkdir -p /app/data
 
 EXPOSE 8000

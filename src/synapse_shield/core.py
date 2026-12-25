@@ -533,6 +533,9 @@ class SynapseDecision:
     headers: dict[str, str] = field(default_factory=dict)
     cohort: dict[str, str] | None = None  # coarse {"input", "dpr"} labels; set for behavioural verdicts
     rule_codes: tuple[str, ...] = ()  # stable codes of the rules behind a shadow block
+    threat_type: str | None = None  # deterministic threat attribution label
+    details: dict[str, Any] | None = None  # engine details / raw token failure context
+    decision_stage: str | None = None  # pipeline stage that produced the verdict
 
     def to_dict(self) -> dict[str, Any]:
         """Convert decision to JSON-serializable dictionary."""
@@ -624,6 +627,8 @@ def _nonce_store_unavailable_decision(path: str = "token") -> SynapseDecision:
             "Retry-After": "1",
             "X-Synapse-Decision": "error",
         },
+        threat_type="STORE_UNAVAILABLE",
+        decision_stage="nonce_unavailable",
     )
 
 
@@ -637,6 +642,8 @@ def _dos_ban_decision(max_10s_limit: int) -> SynapseDecision:
         reasons=[f"Extreme request frequency (>{max_10s_limit} req/10s)"],
         action="block",
         headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
+        threat_type="POISSON_FLOOD",
+        decision_stage="dos_banned",
     )
 
 
@@ -711,8 +718,11 @@ def _evaluate_synapse_request_sync_inner(
     enable_pow: bool | None = None,
     keyboard_only_challenge: bool | None = None,
     short_trace_challenge: bool | None = None,
+    _storage: Any = None,
+    _analyze_fn: Any = None,
 ) -> SynapseDecision:
-    storage = get_storage()
+    storage = _storage if _storage is not None else get_storage()
+    analyze_fn = _analyze_fn if _analyze_fn is not None else analyze_behavior
     if enable_pow is None:
         enable_pow = os.environ.get("SYNAPSE_ENABLE_POW", "").lower() in ("1", "true")
     if keyboard_only_challenge is None:
@@ -740,6 +750,7 @@ def _evaluate_synapse_request_sync_inner(
                 action="shadow_block",
                 shadow_mode=True,
                 headers={"X-Synapse-Decision": "shadow-block", "X-Synapse-Risk-Score": "100.0%"},
+                decision_stage="ip_banned",
             )
         return SynapseDecision(
             allowed=False,
@@ -750,6 +761,7 @@ def _evaluate_synapse_request_sync_inner(
             reasons=["IP_BANNED"],
             action="block",
             headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
+            decision_stage="ip_banned",
         )
 
     # 2. Token presence check
@@ -766,6 +778,7 @@ def _evaluate_synapse_request_sync_inner(
                 action="shadow_block",
                 shadow_mode=True,
                 headers={"X-Synapse-Decision": "shadow-block", "X-Synapse-Risk-Score": "100.0%"},
+                decision_stage="missing_token",
             )
         return SynapseDecision(
             allowed=False,
@@ -776,6 +789,7 @@ def _evaluate_synapse_request_sync_inner(
             reasons=["MISSING_TOKEN"],
             action="block",
             headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
+            decision_stage="missing_token",
         )
 
     # 3. Token cryptographic verification & replay protection
@@ -787,10 +801,22 @@ def _evaluate_synapse_request_sync_inner(
                 return dos_decision
             return _nonce_store_unavailable_decision(path="token")
 
+        is_expired = reason == "TOKEN_EXPIRED"
         is_replay = reason == "REPLAY_DETECTED" or "Replay" in reason or "Yeniden Oynatma" in reason
         if is_replay:
             if METRICS_ENABLED and synapse_replays_detected_total is not None:
                 synapse_replays_detected_total.inc()
+
+        if is_expired:
+            token_threat = "EXPIRED_CHALLENGE"
+            stage = "token_expired"
+        elif "Token Relay" in reason or "Binding Mismatch" in reason:
+            token_threat = "TOKEN_RELAY_ATTACK"
+            stage = "token_error"
+        else:
+            token_threat = "REPLAY_ATTACK"
+            stage = "token_error"
+        token_details = {"raw_reason": reason, "threat_type": token_threat}
 
         # Token-level failures (replay, forged signature, malformed, time-travel, relay) feed only the IP-level
         # 4-strike ban counter. They do NOT give the device (IP+UA) the 60 s +50 penalty: an SDK network retry or
@@ -811,6 +837,9 @@ def _evaluate_synapse_request_sync_inner(
                 action="shadow_block",
                 shadow_mode=True,
                 headers={"X-Synapse-Decision": "shadow-block", "X-Synapse-Risk-Score": "100.0%"},
+                threat_type=token_threat,
+                details=token_details,
+                decision_stage=stage,
             )
 
         return SynapseDecision(
@@ -822,9 +851,19 @@ def _evaluate_synapse_request_sync_inner(
             reasons=[f"TOKEN_{reason}"],
             action="block",
             headers={"X-Synapse-Decision": "block", "X-Synapse-Risk-Score": "100.0%"},
+            threat_type=token_threat,
+            details=token_details,
+            decision_stage=stage,
         )
 
-    # 4. Multi-turn Session Identification & History
+    # 4. Sliding-Window Request Frequency (Poisson Anomaly & DoS protection)
+    recent_request_count = storage.record_and_get_request_count(client_ip, window_sec=10)
+    max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
+    if recent_request_count > max_10s_limit:
+        storage.ban_ip(client_ip, duration_sec=900, reason=f"Extreme request frequency (DoS protection: >{max_10s_limit} req/10s)")
+        return _dos_ban_decision(max_10s_limit)
+
+    # 4.5 Multi-turn Session Identification & History
     # Tie session to client_ip + User-Agent hash to prevent IP-wide collisions on CGNAT / Eduroam
     ua_hash = hashlib.sha256((user_agent or "unknown_ua").encode("utf-8")).hexdigest()[:16]
     session_id = f"ip_{client_ip}_{ua_hash}"
@@ -834,20 +873,13 @@ def _evaluate_synapse_request_sync_inner(
     ip_session_id = ip_shape_session_id(client_ip)
     ip_history = storage.get_session_telemetries(ip_session_id, window_sec=300)
 
-    # 4.5 Sliding-Window Request Frequency (Poisson Anomaly & DoS protection)
-    recent_request_count = storage.record_and_get_request_count(client_ip, window_sec=10)
-    max_10s_limit = int(os.environ.get("SYNAPSE_MAX_REQ_10S", "100"))
-    if recent_request_count > max_10s_limit:
-        storage.ban_ip(client_ip, duration_sec=900, reason=f"Extreme request frequency (DoS protection: >{max_10s_limit} req/10s)")
-        return _dos_ban_decision(max_10s_limit)
-
     # 5. Biometric Kinematics & AI Inference
     # In NAT / CGNAT environments, penalizing the whole IP pushes innocent devices into 403.
     # The short 60s "+50 risk" penalty is scoped per-client (IP + User-Agent), while the 4-strike IP ban stays IP-scoped.
     strike_count = storage.get_client_strike_count(client_key, window_sec=60)
     is_penalized = strike_count >= 1
     start_time = time.perf_counter()
-    bot_score, classification, reasons, details = analyze_behavior(
+    bot_score, classification, reasons, details = analyze_fn(
         telemetry, recent_request_count, is_penalized, accessibility_mode, session_history, ip_history=ip_history
     )
     latency = time.perf_counter() - start_time
@@ -862,11 +894,19 @@ def _evaluate_synapse_request_sync_inner(
         feat.get("mouse_points", 0) + feat.get("key_count", 0) + feat.get("touch_event_count", 0) + feat.get("click_count", 0)
     )
     mouse_points = feat.get("mouse_points", 0)
-    is_stealth = feat.get("is_stealth_automation", False) or (details.get("threat_type") == "STEALTH_AUTOMATION")
-    has_invariance, ip_shape_invariance = invariance_scopes(reasons, details.get("threat_type"))
+    threat_type = (
+        details.get("threat_type", "CLEAN_HUMAN" if classification == "Human" else "UNKNOWN_ANOMALY")
+        if isinstance(details, dict)
+        else ("CLEAN_HUMAN" if classification == "Human" else "UNKNOWN_ANOMALY")
+    )
+    is_stealth = feat.get("is_stealth_automation", False) or (threat_type == "STEALTH_AUTOMATION")
+    has_invariance, ip_shape_invariance = invariance_scopes(reasons, threat_type)
     if ip_shape_invariance and classification != "Bot":
         classification = "Bot"
         bot_score = max(bot_score, 70.0)
+        threat_type = "SESSION_INVARIANCE_BOT"
+        if isinstance(details, dict):
+            details["threat_type"] = threat_type
 
     hard_bot_violation = (
         total_interactive_events == 0
@@ -914,6 +954,9 @@ def _evaluate_synapse_request_sync_inner(
         if is_pow_valid:
             bot_score = max(0.0, bot_score - pow_solved_discount(insufficient_evidence))
             classification = "Human"
+            threat_type = "CLEAN_HUMAN"
+            if isinstance(details, dict):
+                details["threat_type"] = "CLEAN_HUMAN"
             reasons.append("Gray area PoW Challenge successfully solved (Risk reduced).")
             if METRICS_ENABLED and synapse_pow_solved_total is not None:
                 synapse_pow_solved_total.inc()
@@ -936,6 +979,9 @@ def _evaluate_synapse_request_sync_inner(
                     "X-Synapse-Risk-Score": f"{bot_score:.1f}%",
                     "Retry-After": "2",
                 },
+                threat_type=threat_type,
+                details=details if isinstance(details, dict) else {},
+                decision_stage="challenge",
             )
 
     # 7. Final Decision Threshold
@@ -948,7 +994,12 @@ def _evaluate_synapse_request_sync_inner(
         is_mitigated = True
         bot_score = 100.0
         classification = "Bot"
+        threat_type = TRAJECTORY_REPLAY_THREAT
         reasons.append(TRAJECTORY_REPLAY_REASON)
+        if isinstance(details, dict):
+            details["threat_type"] = TRAJECTORY_REPLAY_THREAT
+
+    stage = "trajectory_replay" if trajectory_replay else "behavioral"
 
     # IP+UA session history: final decision only, tagged allowed / blocked (see record_session_history, #3G).
     record_session_history(storage, session_id, details, allowed=not is_mitigated)
@@ -982,6 +1033,9 @@ def _evaluate_synapse_request_sync_inner(
                 },
                 cohort=cohort,
                 rule_codes=codes,
+                threat_type=threat_type,
+                details=details if isinstance(details, dict) else {},
+                decision_stage=stage,
             )
 
         if METRICS_ENABLED and synapse_requests_total is not None:
@@ -1000,6 +1054,9 @@ def _evaluate_synapse_request_sync_inner(
                 "X-Synapse-Decision": "block",
                 "X-Synapse-Risk-Score": f"{bot_score:.1f}%",
             },
+            threat_type=threat_type,
+            details=details if isinstance(details, dict) else {},
+            decision_stage=stage,
         )
 
     # Legitimate Human
@@ -1029,6 +1086,9 @@ def _evaluate_synapse_request_sync_inner(
             "X-Synapse-Risk-Score": f"{bot_score:.1f}%",
         },
         cohort=cohort,
+        threat_type=threat_type,
+        details=details if isinstance(details, dict) else {},
+        decision_stage=stage,
     )
 
 

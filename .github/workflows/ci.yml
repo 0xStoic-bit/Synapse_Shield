@@ -113,3 +113,17 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npx tsc --noEmit -p .
+
+  docker:
+    name: Docker multi-stage build smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t synapse-shield:ci .
+
+      - name: Verify native Rust core and doctor inside container
+        run: |
+          docker run --rm synapse-shield:ci python -c "import synapse_shield; from synapse_shield import synapse_core_rs as r; assert r.is_rust_core_active(), 'Rust core inactive'; assert r.get_core_version().startswith(synapse_shield.__version__), (r.get_core_version(), synapse_shield.__version__); print('Docker OK:', synapse_shield.__version__, r.get_core_version())"
+          docker run --rm synapse-shield:ci synapse-shield doctor
