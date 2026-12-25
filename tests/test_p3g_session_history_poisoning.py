@@ -26,7 +26,9 @@ def _clean_env(monkeypatch):
 
 
 def _bot_entry():
-    bot = adv.generate_linear_telemetry(start=(120.0, 140.0), end=(700.0, 520.0), steps=50, duration_ms=1200.0)
+    # Opposite direction to _gray_human_like() so the normalized shape SimHash cannot randomly land
+    # within Hamming <= 4 of the victim under a random per-process SECRET_KEY.
+    bot = adv.generate_linear_telemetry(start=(700.0, 520.0), end=(120.0, 140.0), steps=50, duration_ms=1200.0)
     return _hist(bot)
 
 
