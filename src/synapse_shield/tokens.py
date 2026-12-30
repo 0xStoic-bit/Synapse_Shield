@@ -33,6 +33,14 @@ REPLAY_DETECTED_REASON = "Yeniden Oynatma Saldırısı: Bu token zaten kullanıl
 DB_FILE = os.environ.get("SYNAPSE_DB_PATH", os.path.join(tempfile.gettempdir(), "synapse_shield.db"))
 
 
+def _parse_secret_key(raw: str) -> bytes:
+    stripped = raw.strip()
+    try:
+        return bytes.fromhex(stripped)
+    except ValueError:
+        return raw.encode("utf-8")
+
+
 def _load_or_generate_secret_key() -> bytes:
     """
     Kalıcı SECRET_KEY yükleme stratejisi: ENV > dosya > yeni oluştur + uyar.
@@ -41,10 +49,7 @@ def _load_or_generate_secret_key() -> bytes:
     # 1. Öncelik: Ortam değişkeni (Hex kodlu veya raw string destekli)
     env_key = os.environ.get("SYNAPSE_SECRET_KEY")
     if env_key:
-        try:
-            return bytes.fromhex(env_key.strip())
-        except ValueError:
-            return env_key.encode("utf-8")
+        return _parse_secret_key(env_key)
 
     # 2. Öncelik: Kalıcı dosya fallback
     key_dir = Path.home() / ".synapse_shield"
@@ -79,6 +84,23 @@ def _load_or_generate_secret_key() -> bytes:
 
 
 SECRET_KEY = _load_or_generate_secret_key()
+
+
+def get_previous_secret_key() -> bytes | None:
+    """Returns the previous SECRET_KEY during zero-downtime rotation, or None."""
+    raw = os.environ.get("SYNAPSE_SECRET_KEY_PREVIOUS")
+    if not raw or not raw.strip():
+        return None
+    prev = _parse_secret_key(raw)
+    if prev == SECRET_KEY:
+        return None
+    return prev
+
+
+def get_verification_keys() -> tuple[bytes, ...]:
+    """Active verification keys in priority order: current SECRET_KEY first, then optional previous key."""
+    prev = get_previous_secret_key()
+    return (SECRET_KEY, prev) if prev is not None else (SECRET_KEY,)
 
 
 _EVENT_TIME_FIELDS = ("t", "down", "up", "time")
@@ -157,7 +179,12 @@ def get_client_subnet(client_ip: str | None) -> str:
         return _ipaddress_subnet(ip_str)
 
 
-def compute_client_binding_hash(client_ip: str | None = None, user_agent: str | None = None) -> str:
+def compute_client_binding_hash(
+    client_ip: str | None = None,
+    user_agent: str | None = None,
+    *,
+    secret_key: bytes | None = None,
+) -> str:
     """
     Computes a deterministic 16-character HMAC digest binding the challenge to the client's network
     subnet (/24 IPv4 or /64 IPv6) and User-Agent. This defeats Token Relay and Harvested Challenge Farm attacks.
@@ -165,10 +192,11 @@ def compute_client_binding_hash(client_ip: str | None = None, user_agent: str | 
     """
     if not client_ip and not user_agent:
         return ""
+    key = SECRET_KEY if secret_key is None else secret_key
     subnet = get_client_subnet(client_ip)
     norm_ua = (user_agent or "").strip().lower()
     raw = f"{subnet}:{norm_ua}".encode("utf-8")
-    return hmac.HMAC(SECRET_KEY, raw, digestmod=hashlib.sha256).hexdigest()[:16]
+    return hmac.HMAC(key, raw, digestmod=hashlib.sha256).hexdigest()[:16]
 
 
 def generate_challenge(
@@ -280,25 +308,29 @@ def verify_and_consume_token(
     except ValueError:
         return False, "Geçersiz zaman damgası", {}
 
-    # 1. Kriptografik HMAC İmzasını Doğrula
-    if bind_hash is not None:
-        expected_sig = hmac.HMAC(
-            SECRET_KEY, f"{nonce}:{ts}:{bind_hash}".encode("utf-8"), digestmod=hashlib.sha256
-        ).hexdigest()
-    else:
-        expected_sig = hmac.HMAC(
-            SECRET_KEY, f"{nonce}:{ts}".encode("utf-8"), digestmod=hashlib.sha256
-        ).hexdigest()
-
+    # 1. Kriptografik HMAC İmzasını Doğrula (aktif anahtar, ardından varsa SYNAPSE_SECRET_KEY_PREVIOUS)
+    sig_payload = (
+        f"{nonce}:{ts}:{bind_hash}".encode("utf-8")
+        if bind_hash is not None
+        else f"{nonce}:{ts}".encode("utf-8")
+    )
+    matched_key: bytes | None = None
     try:
-        if not isinstance(sig, str) or not hmac.compare_digest(sig, expected_sig):
-            return False, "Sahte challenge imzası (Forged Signature)", {}
+        if isinstance(sig, str):
+            for key in get_verification_keys():
+                expected_sig = hmac.HMAC(key, sig_payload, digestmod=hashlib.sha256).hexdigest()
+                if hmac.compare_digest(sig, expected_sig):
+                    matched_key = key
+                    break
     except (TypeError, ValueError):
+        return False, "Sahte challenge imzası (Forged Signature)", {}
+
+    if matched_key is None:
         return False, "Sahte challenge imzası (Forged Signature)", {}
 
     # 1.5 İstemci Bağlama (Token Relay & Farm Attack) Koruması
     if bind_hash is not None:
-        current_binding = compute_client_binding_hash(client_ip, user_agent)
+        current_binding = compute_client_binding_hash(client_ip, user_agent, secret_key=matched_key)
         try:
             if not current_binding or not isinstance(bind_hash, str) or not hmac.compare_digest(bind_hash, current_binding):
                 return (
@@ -436,25 +468,28 @@ def verify_pow_salt(signed_salt: str, client_ip: str | None = None) -> bool:
             diff = int(diff_str)
         except ValueError:
             return False
-        expected_sig = hmac.HMAC(SECRET_KEY, f"{salt_hex}:{ts}:{diff}{ip_part}".encode(), digestmod=hashlib.sha256).hexdigest()
-        try:
-            if not isinstance(sig, str) or not hmac.compare_digest(sig, expected_sig):
-                return False
-        except (TypeError, ValueError):
-            return False
+        sig_payload = f"{salt_hex}:{ts}:{diff}{ip_part}".encode()
     elif len(parts) == 3:
         salt_hex, ts_str, sig = parts
         try:
             ts = int(ts_str)
         except ValueError:
             return False
-        expected_sig = hmac.HMAC(SECRET_KEY, f"{salt_hex}:{ts}{ip_part}".encode(), digestmod=hashlib.sha256).hexdigest()
-        try:
-            if not isinstance(sig, str) or not hmac.compare_digest(sig, expected_sig):
-                return False
-        except (TypeError, ValueError):
-            return False
+        sig_payload = f"{salt_hex}:{ts}{ip_part}".encode()
     else:
+        return False
+
+    matched = False
+    try:
+        if isinstance(sig, str):
+            for key in get_verification_keys():
+                expected_sig = hmac.HMAC(key, sig_payload, digestmod=hashlib.sha256).hexdigest()
+                if hmac.compare_digest(sig, expected_sig):
+                    matched = True
+                    break
+    except (TypeError, ValueError):
+        return False
+    if not matched:
         return False
 
     now_ms = int(time.time() * 1000)

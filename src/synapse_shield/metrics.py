@@ -1,5 +1,8 @@
 import os
 
+REQUEST_OUTCOMES = ("allow", "challenge", "block", "error")
+REQUEST_STAGES = ("token_verify", "analyze_behavior", "fingerprint", "storage_writes")
+
 try:
     from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, multiprocess
 
@@ -28,9 +31,22 @@ try:
     synapse_request_duration_seconds = Histogram(
         "synapse_request_duration_seconds",
         "End-to-end Synapse Shield request decision duration (token, fingerprint, storage, and inference)",
+        ["outcome"],
         registry=registry,
         buckets=LATENCY_BUCKETS,
     )
+    for _outcome in REQUEST_OUTCOMES:
+        synapse_request_duration_seconds.labels(outcome=_outcome)
+
+    synapse_stage_duration_seconds = Histogram(
+        "synapse_stage_duration_seconds",
+        "Per-stage Synapse Shield request decision duration (token_verify, analyze_behavior, fingerprint, storage_writes)",
+        ["stage"],
+        registry=registry,
+        buckets=LATENCY_BUCKETS,
+    )
+    for _stage in REQUEST_STAGES:
+        synapse_stage_duration_seconds.labels(stage=_stage)
 
     synapse_replays_detected_total = Counter(
         "synapse_replays_detected_total",
@@ -106,12 +122,26 @@ try:
         registry=registry,
     )
 
+    synapse_redis_circuit_open = Gauge(
+        "synapse_redis_circuit_open",
+        "Whether the Redis storage circuit breaker is currently open (1) or closed (0)",
+        registry=registry,
+    )
+
+    synapse_redis_fallback_total = Counter(
+        "synapse_redis_fallback_total",
+        "Total Redis storage operations that fell back to local SQLite",
+        ["op", "reason"],
+        registry=registry,
+    )
+
     METRICS_ENABLED = True
 except ImportError:
     METRICS_ENABLED = False
     synapse_requests_total = None
     synapse_inference_latency_seconds = None
     synapse_request_duration_seconds = None
+    synapse_stage_duration_seconds = None
     synapse_replays_detected_total = None
     synapse_trajectory_replay_total = None
     synapse_active_bans = None
@@ -123,3 +153,5 @@ except ImportError:
     synapse_nonce_store_unavailable_total = None
     synapse_native_fallback_total = None
     synapse_proxy_config_warnings_total = None
+    synapse_redis_circuit_open = None
+    synapse_redis_fallback_total = None

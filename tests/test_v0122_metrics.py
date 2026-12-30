@@ -77,12 +77,14 @@ def _sample_value(metric, **labels: str) -> float:
     return float(metric._value.get())
 
 
-def _histogram_count(histogram, metric_name: str) -> float:
+def _histogram_count(histogram, metric_name: str, labels: dict[str, str] | None = None) -> float:
+    total = 0.0
     for fam in histogram.collect():
         for sample in fam.samples:
             if sample.name == f"{metric_name}_count":
-                return float(sample.value)
-    return 0.0
+                if labels is None or all(sample.labels.get(k) == v for k, v in labels.items()):
+                    total += float(sample.value)
+    return total
 
 
 def _latency_count() -> float:
@@ -112,7 +114,11 @@ def test_latency_histogram_has_sub_ms_buckets_and_preserves_existing():
     assert resp.status_code == 200
     for b in SUB_MS_BUCKETS:
         assert f'synapse_inference_latency_seconds_bucket{{le="{b}"}}' in resp.text
-        assert f'synapse_request_duration_seconds_bucket{{le="{b}"}}' in resp.text
+        assert f'synapse_request_duration_seconds_bucket{{le="{b}",outcome="allow"}}' in resp.text
+    for outcome in metrics.REQUEST_OUTCOMES:
+        assert f'synapse_request_duration_seconds_bucket{{le="0.001",outcome="{outcome}"}}' in resp.text
+    for stage in metrics.REQUEST_STAGES:
+        assert f'synapse_stage_duration_seconds_bucket{{le="0.001",stage="{stage}"}}' in resp.text
 
 
 @pytest.mark.skipif(not metrics.METRICS_ENABLED, reason="prometheus_client not installed")
@@ -562,9 +568,12 @@ from synapse_shield.storage import SQLiteStorageBackend, set_storage
 assert metrics.METRICS_ENABLED is False
 assert metrics.synapse_inference_latency_seconds is None
 assert metrics.synapse_request_duration_seconds is None
+assert metrics.synapse_stage_duration_seconds is None
 assert metrics.synapse_nonce_store_unavailable_total is None
 assert metrics.synapse_native_fallback_total is None
 assert metrics.synapse_proxy_config_warnings_total is None
+assert metrics.synapse_redis_circuit_open is None
+assert metrics.synapse_redis_fallback_total is None
 
 _native.record_native_fallback("extract_features")
 set_storage(SQLiteStorageBackend(db_path={db_path!r}))
@@ -599,13 +608,17 @@ def test_monitoring_recording_rules_and_operational_dashboard():
     rules = [r for g in doc["groups"] for r in g["rules"]]
     exprs = "\n".join(r["expr"] for r in rules)
     assert 'le="0.001"' in exprs
+    assert 'outcome!="error"' in exprs
     assert "synapse_request_duration_seconds_bucket" in exprs
+    assert "synapse_stage_duration_seconds_bucket" in exprs
     assert "synapse_inference_latency_seconds_bucket" in exprs
     assert "analyze_behavior" in "\n".join(r["record"] for r in rules)
     for metric_name in (
         "synapse_nonce_store_unavailable_total",
         "synapse_native_fallback_total",
         "synapse_proxy_config_warnings_total",
+        "synapse_redis_circuit_open",
+        "synapse_redis_fallback_total",
     ):
         assert metric_name in exprs
 
@@ -618,12 +631,16 @@ def test_monitoring_recording_rules_and_operational_dashboard():
     panel_exprs = "\n".join(t["expr"] for p in dash["panels"] for t in p.get("targets", []))
     panel_titles = "\n".join(p["title"] for p in dash["panels"])
     assert 'synapse_request_duration_seconds_bucket{le="0.001"}' in panel_exprs
+    assert 'outcome!="error"' in panel_exprs
     assert "synapse_request_duration_seconds_bucket" in panel_exprs
+    assert "synapse_stage_duration_seconds_bucket" in panel_exprs
     assert "synapse_inference_latency_seconds_bucket" in panel_exprs
     assert "analyze_behavior" in panel_titles
     for metric_name in (
         "synapse_nonce_store_unavailable_total",
         "synapse_native_fallback_total",
         "synapse_proxy_config_warnings_total",
+        "synapse_redis_circuit_open",
+        "synapse_redis_fallback_total",
     ):
         assert metric_name in panel_exprs

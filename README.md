@@ -60,7 +60,7 @@ cd Synapse_Shield
 docker-compose up -d
 ```
 
-The API and dashboard are on <http://localhost:8000>.
+The API and dashboard are on <http://localhost:8000>. The multi-stage `Dockerfile` builds the native Rust core from source and runs as non-root `USER synapse` with a `/health` `HEALTHCHECK`.
 </details>
 
 <details>

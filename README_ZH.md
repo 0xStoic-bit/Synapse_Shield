@@ -59,7 +59,7 @@ cd Synapse_Shield
 docker-compose up -d
 ```
 
-API 和仪表盘位于 <http://localhost:8000>。
+API 和仪表盘位于 <http://localhost:8000>。多阶段 `Dockerfile` 从源码构建原生 Rust 核心，并以非 root 用户 `USER synapse` 运行，内置 `/health` `HEALTHCHECK`。
 </details>
 
 <details>
@@ -131,6 +131,7 @@ app.add_middleware(SynapseShieldMiddleware, protected_paths=["/api/login"])
 | 了解检测原理 | [Architecture](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/ARCHITECTURE.md) |
 | 查看攻击测试结果 | [Benchmarks](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/BENCHMARKS.md) |
 | 按版本浏览全部功能 | [Feature history](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/FEATURES.md) |
+| 运行测试或构建 Rust 核心 | [Tests](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/tests/README.md) · [Rust core](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/crates/synapse_core_rs/README.md) · [SDK tests](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/sdk-tests/README.md) |
 
 完整索引：[`docs/`](https://github.com/0xStoic-bit/Synapse_Shield/blob/main/docs/README.md)。
 

@@ -28,6 +28,17 @@ from typing import Any, Optional
 from ._native import NATIVE_ERRORS, record_native_fallback
 
 try:
+    from .metrics import (
+        METRICS_ENABLED as _METRICS_ENABLED,
+        synapse_redis_circuit_open as _redis_circuit_open_gauge,
+        synapse_redis_fallback_total as _redis_fallback_counter,
+    )
+except ImportError:
+    _METRICS_ENABLED = False
+    _redis_circuit_open_gauge = None
+    _redis_fallback_counter = None
+
+try:
     from . import synapse_core_rs
 
     HAS_RUST_CORE = bool(synapse_core_rs.is_rust_core_active())
@@ -917,6 +928,7 @@ class RedisStorageBackend(StorageBackend):
         self._cb_open_until = 0.0
         self._cb_probe_in_flight = False
         self._monotonic = time.monotonic
+        self._set_circuit_gauge(False)
 
         if client is not None:
             self.client = client
@@ -968,14 +980,24 @@ class RedisStorageBackend(StorageBackend):
         with self._cb_lock:
             self._cb_probe_in_flight = False
 
+    def _set_circuit_gauge(self, is_open: bool) -> None:
+        if _METRICS_ENABLED and _redis_circuit_open_gauge is not None:
+            _redis_circuit_open_gauge.set(1.0 if is_open else 0.0)
+
+    def _inc_fallback(self, op: str, reason: str) -> None:
+        if _METRICS_ENABLED and _redis_fallback_counter is not None:
+            _redis_fallback_counter.labels(op=op, reason=reason).inc()
+
     def _record_redis_success(self) -> None:
         with self._cb_lock:
             self._cb_consecutive_failures = 0
             self._cb_open_until = 0.0
             self._cb_probe_in_flight = False
+        self._set_circuit_gauge(False)
 
     def _record_redis_failure(self, op: str, err: Exception) -> None:
         opened = False
+        circuit_open = False
         with self._cb_lock:
             self._cb_probe_in_flight = False
             self._cb_consecutive_failures += 1
@@ -983,6 +1005,10 @@ class RedisStorageBackend(StorageBackend):
                 now = self._monotonic()
                 opened = now >= self._cb_open_until
                 self._cb_open_until = now + self._cb_cooldown_sec
+                circuit_open = True
+        self._inc_fallback(op, "error")
+        if circuit_open:
+            self._set_circuit_gauge(True)
         if opened:
             logger.warning(
                 "Redis circuit breaker opened for %.1fs after %d consecutive failures (op=%s, err=%s)",
@@ -1004,6 +1030,7 @@ class RedisStorageBackend(StorageBackend):
         """Atomic SET key 1 EX ttl NX - returns FRESH if key was set, REPLAY if already existed."""
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("consume_nonce", "circuit_open")
             return self._fallback_consume_nonce(nonce, ttl_sec)
         try:
             key = f"synapse:nonce:{nonce}"
@@ -1026,6 +1053,7 @@ class RedisStorageBackend(StorageBackend):
     def is_ip_banned(self, ip: str) -> bool:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("is_ip_banned", "circuit_open")
             return self.fallback.is_ip_banned(ip)
         try:
             key = f"synapse:ban:{ip}"
@@ -1055,6 +1083,8 @@ class RedisStorageBackend(StorageBackend):
                 if is_probe:
                     self._release_probe()
                 raise
+        else:
+            self._inc_fallback("ban_ip", "circuit_open")
         # Bans are always mirrored into the local fallback. Otherwise a Redis outage would make
         # is_ip_banned() fall back to a store that never saw the ban, and quarantined IPs would
         # pass for the duration of the outage (fail-open). Bans are rare, so the write is cheap.
@@ -1077,6 +1107,8 @@ class RedisStorageBackend(StorageBackend):
                 if is_probe:
                     self._release_probe()
                 raise
+        else:
+            self._inc_fallback("unban_ip", "circuit_open")
         try:
             self.fallback.unban_ip(ip)
         except Exception as e:
@@ -1092,6 +1124,7 @@ class RedisStorageBackend(StorageBackend):
     ) -> bool:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("record_bot_strike", "circuit_open")
             return self.fallback.record_bot_strike(
                 ip, threshold=threshold, window_sec=window_sec, ban_duration_sec=ban_duration_sec, reason=reason
             )
@@ -1130,6 +1163,7 @@ class RedisStorageBackend(StorageBackend):
     def get_bot_strike_count(self, ip: str, window_sec: int = 60) -> int:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("get_bot_strike_count", "circuit_open")
             return self.fallback.get_bot_strike_count(ip, window_sec)
         try:
             key = f"synapse:strikes:{ip}"
@@ -1152,6 +1186,7 @@ class RedisStorageBackend(StorageBackend):
     def record_client_strike(self, client_key: str, window_sec: int = 60) -> None:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("record_client_strike", "circuit_open")
             self.fallback.record_client_strike(client_key, window_sec)
             return
         try:
@@ -1175,6 +1210,7 @@ class RedisStorageBackend(StorageBackend):
     def get_client_strike_count(self, client_key: str, window_sec: int = 60) -> int:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("get_client_strike_count", "circuit_open")
             return self.fallback.get_client_strike_count(client_key, window_sec)
         try:
             key = f"synapse:cstrikes:{client_key}"
@@ -1197,6 +1233,7 @@ class RedisStorageBackend(StorageBackend):
     def consume_trajectory_fp(self, fp: str, ttl_sec: int = 3600) -> bool:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("consume_trajectory_fp", "circuit_open")
             return self.fallback.consume_trajectory_fp(fp, ttl_sec=ttl_sec)
         try:
             res = bool(self.client.set(f"synapse:trajfp:{fp}", "1", ex=ttl_sec, nx=True))
@@ -1214,6 +1251,7 @@ class RedisStorageBackend(StorageBackend):
     def clear_all(self) -> None:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("clear_all", "circuit_open")
             self.fallback.clear_all()
             return
         try:
@@ -1233,6 +1271,7 @@ class RedisStorageBackend(StorageBackend):
     def record_and_get_request_count(self, ip: str, window_sec: int = 10) -> int:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("record_and_get_request_count", "circuit_open")
             return self.fallback.record_and_get_request_count(ip, window_sec)
         try:
             key = f"synapse:req_count:{ip}"
@@ -1259,6 +1298,7 @@ class RedisStorageBackend(StorageBackend):
     ) -> None:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("record_session_telemetry", "circuit_open")
             self.fallback.record_session_telemetry(session_id, metrics, max_history, window_sec)
             return
         try:
@@ -1284,6 +1324,7 @@ class RedisStorageBackend(StorageBackend):
     def get_session_telemetries(self, session_id: str, window_sec: int = 300) -> list[dict]:
         allow, is_probe = self._try_acquire_redis()
         if not allow:
+            self._inc_fallback("get_session_telemetries", "circuit_open")
             return self.fallback.get_session_telemetries(session_id, window_sec)
         try:
             key = f"synapse:session:{session_id}"

@@ -1,5 +1,5 @@
 /**
- * Synapse Shield SDK v0.12.5 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
+ * Synapse Shield SDK v0.12.6 - Cryptographic Behavioral & Mobile Biometric Telemetry Collector
  * Next-Gen Open-Source Behavioral Biometrics & Bot Mitigation Engine (Desktop + Mobile SDK v2.0)
  */
 
@@ -87,7 +87,7 @@
     "th", "er", "on", "an", "re", "he", "in", "ed", "nd", "ha",
     "at", "en", "es", "of", "or", "nt", "ea", "ti", "to", "it",
     "st", "io", "le", "is", "ou", "ar", "as", "de", "rt", "ve",
-    "la", "le", "ik", "ak", "el", "al", "ma", "me", "ba", "ka"
+    "la", "ik", "ak", "el", "al", "ma", "me", "ba", "ka"
   ]);
 
   // Zero-PII: only keys on a closed allow-list of UI Events control keys ("Enter", "ArrowLeft",

@@ -683,15 +683,35 @@ def _nonce_store_unavailable_response(path: str = "token", *, count_metric: bool
     )
 
 
+def _status_to_outcome(status_code: int) -> str:
+    if status_code == 200:
+        return "allow"
+    if status_code == 403:
+        return "block"
+    if status_code == 429:
+        return "challenge"
+    return "error"
+
+
 def _observe_request_duration(func):
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
         start = time.perf_counter()
+        outcome = "error"
         try:
-            return await func(*args, **kwargs)
+            res = await func(*args, **kwargs)
+            if isinstance(res, dict):
+                raw_dec = res.get("decision")
+                outcome = raw_dec if raw_dec in ("allow", "challenge", "block", "error") else "error"
+            elif hasattr(res, "status_code"):
+                outcome = _status_to_outcome(int(res.status_code))
+            return res
+        except HTTPException as exc:
+            outcome = _status_to_outcome(int(exc.status_code))
+            raise
         finally:
             if prom.METRICS_ENABLED and prom.synapse_request_duration_seconds is not None:
-                prom.synapse_request_duration_seconds.observe(time.perf_counter() - start)
+                prom.synapse_request_duration_seconds.labels(outcome=outcome).observe(time.perf_counter() - start)
 
     return wrapper
 

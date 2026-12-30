@@ -16,7 +16,8 @@ Back to the [documentation index](README.md).
 
 | Variable | Why |
 | :--- | :--- |
-| `SYNAPSE_SECRET_KEY` | Signs challenges and keys every HMAC (device penalty, trajectory fingerprint, shape hash). If unset, a key is generated and kept in a local file. **Every server/pod must share the same value**, otherwise tokens and replay checks only work on the pod that issued them. Rotating it forgets at most ~1 hour of replay fingerprints and 60 s of device penalties. |
+| `SYNAPSE_SECRET_KEY` | Signs challenges and keys every HMAC (device penalty, trajectory fingerprint, shape hash). If unset, a key is generated and kept in a local file. **Every server/pod must share the same value**, otherwise tokens and replay checks only work on the pod that issued them. |
+| `SYNAPSE_SECRET_KEY_PREVIOUS` | Optional previous key accepted **for verification only** during zero-downtime key rotation (challenges, client-binding hashes, PoW salts, and trajectory replay checks). New challenges and salts are always signed with `SYNAPSE_SECRET_KEY`. Remove once old tokens (~60 s) and replay TTL (~1 h) have expired. |
 | `SYNAPSE_ADMIN_SECRET` | Protects admin endpoints (`/api/clear`, metrics, log export, dashboard console). Admin endpoints return the same 401 for every failure; the reason (`not configured` / `invalid` / `missing`) is written to the `synapse_shield.main` logger. |
 | `SYNAPSE_REDIS_URL` | Needed when you run more than one worker or server, so nonces, strikes and bans are shared (see [Storage](#storage-redis-and-logs)). |
 | `SYNAPSE_TRUSTED_PROXIES` | Behind a load balancer or CDN, list its addresses so the real client IP is read from the configured `SYNAPSE_PROXY_HEADER` (default `X-Forwarded-For`). Default `127.0.0.1,::1,localhost`; CIDR ranges are accepted. |
@@ -101,11 +102,14 @@ Operational metrics (labels never contain an IP, user agent or token):
 
 | Metric | What it measures |
 | :--- | :--- |
-| `synapse_request_duration_seconds` | Histogram of the whole decision per request (token check, nonce, scoring, fingerprint, storage writes), every outcome including early 403 / 429 / 503 returns. Use this one for the < 1 ms budget. |
+| `synapse_request_duration_seconds{outcome}` | Histogram of the whole decision per request (token check, nonce, scoring, fingerprint, storage writes), labeled by bounded `outcome` (`allow`, `challenge`, `block`, `error`). Track `outcome!="error"` alongside all outcomes so fast 503/400 responses do not flatter p95. |
+| `synapse_stage_duration_seconds{stage}` | Histogram breaking down request latency by bounded `stage` (`token_verify`, `analyze_behavior`, `fingerprint`, `storage_writes`). |
 | `synapse_inference_latency_seconds` | Histogram of `analyze_behavior` only (behavioural scoring). |
 | `synapse_nonce_store_unavailable_total{path}` | 503 `NONCE_STORE_UNAVAILABLE` responses, `path` = `token` or `pow`. |
 | `synapse_native_fallback_total{site}` | Calls where the native Rust core raised or panicked and the request fell back to Python / the database. Should stay at 0. |
 | `synapse_proxy_config_warnings_total{kind}` | Reverse-proxy setup warnings: `unknown_header` (invalid `SYNAPSE_PROXY_HEADER`) or `cloudflare_hint` (`CF-Connecting-IP` present while another header is configured). |
+| `synapse_redis_circuit_open` | Gauge showing whether the Redis circuit breaker is currently open (`1`) or closed (`0`). |
+| `synapse_redis_fallback_total{op,reason}` | Counter of Redis storage operations routed to the local SQLite fallback, by method `op` and `reason` (`error` or `circuit_open`). Healthy `ban_ip`/`unban_ip` mirror writes are not counted. |
 
 Both histograms have sub-millisecond buckets (100 µs to 5 ms, then 10 ms to 1 s); the buckets used before v0.12.2 are kept, so existing queries still work.
 

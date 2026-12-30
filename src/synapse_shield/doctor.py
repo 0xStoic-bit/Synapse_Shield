@@ -118,6 +118,7 @@ def check_ai_model_weights() -> dict[str, Any]:
 def check_cryptographic_engine() -> dict[str, Any]:
     from synapse_shield.tokens import (
         generate_challenge,
+        get_previous_secret_key,
     )
 
     env_key = os.environ.get("SYNAPSE_SECRET_KEY")
@@ -133,6 +134,8 @@ def check_cryptographic_engine() -> dict[str, Any]:
         msg += " (Warning: SYNAPSE_SECRET_KEY not in env; using persistent file fallback)"
     else:
         msg += " (Production SYNAPSE_SECRET_KEY configured)"
+    if get_previous_secret_key() is not None:
+        msg += ", dual-key rotation active (SYNAPSE_SECRET_KEY_PREVIOUS)"
 
     return {
         "name": "Cryptographic Token & Binding",

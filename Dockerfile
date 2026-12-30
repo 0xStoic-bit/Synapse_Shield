@@ -33,8 +33,16 @@ ENV PYTHONUNBUFFERED=1 \
     SYNAPSE_DB_PATH=/app/data/synapse_shield.db \
     SYNAPSE_DATASET_PATH=/app/data/synapse_dataset.db
 
-RUN mkdir -p /app/data
+RUN groupadd -r synapse \
+    && useradd -r -g synapse -d /app -s /sbin/nologin synapse \
+    && mkdir -p /app/data \
+    && chown -R synapse:synapse /app
+
+USER synapse
 
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
 
 CMD ["uvicorn", "synapse_shield.main:app", "--host", "0.0.0.0", "--port", "8000"]

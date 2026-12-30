@@ -123,7 +123,8 @@ jobs:
       - name: Build Docker image
         run: docker build -t synapse-shield:ci .
 
-      - name: Verify native Rust core and doctor inside container
+      - name: Verify native Rust core, non-root user, and doctor inside container
         run: |
+          docker run --rm synapse-shield:ci sh -c 'test "$(id -u)" -ne 0 && echo "Non-root user: $(id -un)"'
           docker run --rm synapse-shield:ci python -c "import synapse_shield; from synapse_shield import synapse_core_rs as r; assert r.is_rust_core_active(), 'Rust core inactive'; assert r.get_core_version().startswith(synapse_shield.__version__), (r.get_core_version(), synapse_shield.__version__); print('Docker OK:', synapse_shield.__version__, r.get_core_version())"
           docker run --rm synapse-shield:ci synapse-shield doctor

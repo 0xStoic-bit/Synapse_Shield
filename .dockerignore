@@ -11,6 +11,8 @@ __pycache__
 *.egg-info
 *.pyd
 *.dll
+*.pdb
+*.so
 .venv*
 venv*
 env*
@@ -29,6 +31,12 @@ htmlcov
 coverage.xml
 tests/
 scripts/
+sdk-tests/
+site/
+docs/
+deploy/
+research/
+mutants/
 
 # Databases & Runtime State
 data/
@@ -37,13 +45,21 @@ data/
 *.db-shm
 *.sqlite*
 dump.rdb
+synapse_weights.npz
+
+# Secrets & Local Env
+.env*
+secret*.txt
+*.pem
+credentials.json
 
 # Frontend Dependencies & Builds
 node_modules
 synapse-shield-react/
 synapse-shield-vue/
 
-# Logs & Temporary Files
+# Logs, Archives & Temporary Files
+backups/
 *.log
 *.tmp
 temp_*
@@ -60,7 +76,16 @@ some_opens*.txt
 notes*.txt
 *.local.txt
 devto_article.md
+devto_*.md
+devto_assets/
+reddit_*.md
 *article*.md
 arena_*.md
+CHANGELOG.md
+AGENTS.md
+CLAUDE.md
+.claude/
+aciklar.md
+save.md
 graphify-out/
 

@@ -27,6 +27,7 @@ from synapse_shield.tokens import (
     SECRET_KEY,
     _verify_and_consume_pow_result,
     generate_pow_salt,
+    get_previous_secret_key,
     verify_and_consume_token,
 )
 
@@ -44,6 +45,7 @@ try:
         synapse_shadow_outcomes_total,
         synapse_shadow_requests_total,
         synapse_shadow_rules_total,
+        synapse_stage_duration_seconds,
         synapse_trajectory_replay_total,
     )
 except ImportError:
@@ -59,6 +61,7 @@ except ImportError:
     synapse_shadow_cohort_total = None
     synapse_shadow_outcomes_total = None
     synapse_shadow_rules_total = None
+    synapse_stage_duration_seconds = None
     synapse_trajectory_replay_total = None
 
 logger = logging.getLogger("synapse_shield.core")
@@ -187,22 +190,38 @@ def is_trajectory_replay(storage: Any, telemetry: Any, shadow: bool = False) -> 
     """Consume the trajectory fingerprint; True when it was already accepted within the TTL.
 
     Call only at the allow decision. Low-entropy / malformed trajectories are not fingerprinted (False).
+    During zero-downtime key rotation (SYNAPSE_SECRET_KEY_PREVIOUS), also checks the previous-key
+    fingerprint so trajectories accepted immediately before rotation remain protected.
     """
     if not trajectory_replay_enabled():
         return False
     fp = trajectory_fingerprint(telemetry)
     if fp is None:
         return False
+    ttl = trajectory_fp_ttl()
     try:
-        first = storage.consume_trajectory_fp(fp, ttl_sec=trajectory_fp_ttl())
+        first = storage.consume_trajectory_fp(fp, ttl_sec=ttl)
     except Exception as e:  # fail-open: a storage error must not block a human as a replay
         logger.warning("consume_trajectory_fp failed (%s); trajectory replay check skipped", e)
         return False
-    if first:
-        return False
-    if METRICS_ENABLED and synapse_trajectory_replay_total is not None:
-        synapse_trajectory_replay_total.labels(mode="shadow" if shadow else "enforce").inc()
-    return True
+    if not first:
+        if METRICS_ENABLED and synapse_trajectory_replay_total is not None:
+            synapse_trajectory_replay_total.labels(mode="shadow" if shadow else "enforce").inc()
+        return True
+    prev_key = get_previous_secret_key()
+    if prev_key is not None:
+        prev_fp = trajectory_fingerprint(telemetry, secret_key=prev_key)
+        if prev_fp is not None and prev_fp != fp:
+            try:
+                prev_first = storage.consume_trajectory_fp(prev_fp, ttl_sec=ttl)
+            except Exception as e:
+                logger.warning("consume_trajectory_fp (previous key) failed (%s); skipped", e)
+                return False
+            if not prev_first:
+                if METRICS_ENABLED and synapse_trajectory_replay_total is not None:
+                    synapse_trajectory_replay_total.labels(mode="shadow" if shadow else "enforce").inc()
+                return True
+    return False
 
 
 def get_trusted_proxies() -> set[str]:
@@ -663,6 +682,17 @@ def _count_and_check_dos_on_unavailable(storage: Any, client_ip: str) -> Synapse
     return None
 
 
+def _decision_outcome(decision: SynapseDecision) -> str:
+    action = decision.action
+    if action == "allow":
+        return "allow"
+    if action == "challenge":
+        return "challenge"
+    if action == "error":
+        return "error"
+    return "block"
+
+
 def evaluate_synapse_request_sync(
     client_ip: str,
     user_agent: str,
@@ -687,8 +717,9 @@ def evaluate_synapse_request_sync(
     traces whose score the short-trace gate (engine #38a) lowered.
     """
     req_start = time.perf_counter()
+    outcome = "error"
     try:
-        return _evaluate_synapse_request_sync_inner(
+        decision = _evaluate_synapse_request_sync_inner(
             client_ip=client_ip,
             user_agent=user_agent,
             token=token,
@@ -701,9 +732,11 @@ def evaluate_synapse_request_sync(
             keyboard_only_challenge=keyboard_only_challenge,
             short_trace_challenge=short_trace_challenge,
         )
+        outcome = _decision_outcome(decision)
+        return decision
     finally:
         if METRICS_ENABLED and synapse_request_duration_seconds is not None:
-            synapse_request_duration_seconds.observe(time.perf_counter() - req_start)
+            synapse_request_duration_seconds.labels(outcome=outcome).observe(time.perf_counter() - req_start)
 
 
 def _evaluate_synapse_request_sync_inner(
@@ -735,6 +768,7 @@ def _evaluate_synapse_request_sync_inner(
         )
     is_shadow = mode.lower() == "shadow"
     client_key = client_strike_key(client_ip, user_agent)
+    observe_stages = METRICS_ENABLED and synapse_stage_duration_seconds is not None
 
     # 1. IP Ban check
     if storage.is_ip_banned(client_ip):
@@ -793,7 +827,12 @@ def _evaluate_synapse_request_sync_inner(
         )
 
     # 3. Token cryptographic verification & replay protection
-    is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=client_ip, user_agent=user_agent)
+    if observe_stages:
+        tok_start = time.perf_counter()
+        is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=client_ip, user_agent=user_agent)
+        synapse_stage_duration_seconds.labels(stage="token_verify").observe(time.perf_counter() - tok_start)
+    else:
+        is_valid, reason, telemetry = verify_and_consume_token(token, client_ip=client_ip, user_agent=user_agent)
     if not is_valid:
         if reason == "NONCE_STORE_UNAVAILABLE":
             dos_decision = _count_and_check_dos_on_unavailable(storage, client_ip)
@@ -823,7 +862,12 @@ def _evaluate_synapse_request_sync_inner(
         # a double submit resends the same token, and the next clean request of that real user must not be
         # penalized. The per-device penalty comes only from a behavioural verdict (step 7). Same as main.py.
         if reason not in ("TOKEN_EXPIRED", "NONCE_STORE_UNAVAILABLE"):
-            storage.record_bot_strike(client_ip)
+            if observe_stages:
+                sw_start = time.perf_counter()
+                storage.record_bot_strike(client_ip)
+                synapse_stage_duration_seconds.labels(stage="storage_writes").observe(time.perf_counter() - sw_start)
+            else:
+                storage.record_bot_strike(client_ip)
 
         if is_shadow:
             if METRICS_ENABLED and synapse_shadow_requests_total is not None:
@@ -887,6 +931,8 @@ def _evaluate_synapse_request_sync_inner(
     # IP+UA session history is written at the final decision (record_session_history, below), see #3G.
     if METRICS_ENABLED and synapse_inference_latency_seconds is not None:
         synapse_inference_latency_seconds.observe(latency)
+    if observe_stages:
+        synapse_stage_duration_seconds.labels(stage="analyze_behavior").observe(latency)
 
     # 6. Gray Area Proof-of-Work (Smart Challenge) Flow
     feat = details.get("features", {}) if isinstance(details, dict) else {}
@@ -989,23 +1035,47 @@ def _evaluate_synapse_request_sync_inner(
 
     # 7.5 Trajectory replay: consumed only on the allow path (see TRAJECTORY_REPLAY_REASON above).
     trajectory_replay = False
-    if not is_mitigated and is_trajectory_replay(storage, telemetry, shadow=is_shadow):
-        trajectory_replay = True
-        is_mitigated = True
-        bot_score = 100.0
-        classification = "Bot"
-        threat_type = TRAJECTORY_REPLAY_THREAT
-        reasons.append(TRAJECTORY_REPLAY_REASON)
-        if isinstance(details, dict):
-            details["threat_type"] = TRAJECTORY_REPLAY_THREAT
+    if not is_mitigated:
+        if observe_stages and trajectory_replay_enabled():
+            fp_start = time.perf_counter()
+            replayed = is_trajectory_replay(storage, telemetry, shadow=is_shadow)
+            synapse_stage_duration_seconds.labels(stage="fingerprint").observe(time.perf_counter() - fp_start)
+        else:
+            replayed = is_trajectory_replay(storage, telemetry, shadow=is_shadow)
+        if replayed:
+            trajectory_replay = True
+            is_mitigated = True
+            bot_score = 100.0
+            classification = "Bot"
+            threat_type = TRAJECTORY_REPLAY_THREAT
+            reasons.append(TRAJECTORY_REPLAY_REASON)
+            if isinstance(details, dict):
+                details["threat_type"] = TRAJECTORY_REPLAY_THREAT
 
     stage = "trajectory_replay" if trajectory_replay else "behavioral"
 
     # IP+UA session history: final decision only, tagged allowed / blocked (see record_session_history, #3G).
-    record_session_history(storage, session_id, details, allowed=not is_mitigated)
+    sw_elapsed = 0.0
+    if observe_stages:
+        sw_start = time.perf_counter()
+        record_session_history(storage, session_id, details, allowed=not is_mitigated)
+        sw_elapsed += time.perf_counter() - sw_start
+    else:
+        record_session_history(storage, session_id, details, allowed=not is_mitigated)
 
     if is_mitigated:
-        if trajectory_replay:
+        if observe_stages:
+            sw_start = time.perf_counter()
+            if trajectory_replay:
+                # Same policy as token-level replay: IP 4-strike counter only, no per-device +50 penalty.
+                storage.record_bot_strike(client_ip)
+            else:
+                if counts_as_ip_strike(bot_score, hard_bot_violation):
+                    storage.record_bot_strike(client_ip)
+                storage.record_client_strike(client_key, window_sec=60)
+            sw_elapsed += time.perf_counter() - sw_start
+            synapse_stage_duration_seconds.labels(stage="storage_writes").observe(sw_elapsed)
+        elif trajectory_replay:
             # Same policy as token-level replay: IP 4-strike counter only, no per-device +50 penalty.
             storage.record_bot_strike(client_ip)
         else:
@@ -1070,7 +1140,13 @@ def _evaluate_synapse_request_sync_inner(
 
     # IP-only shape history (#39-C) is written ONLY for allowed requests: a blocked / challenged bot on a shared
     # CGNAT IP must not be able to seed the history that the next (human) request on that IP is compared with.
-    record_ip_shape_history(storage, ip_session_id, details)
+    if observe_stages:
+        sw_start = time.perf_counter()
+        record_ip_shape_history(storage, ip_session_id, details)
+        sw_elapsed += time.perf_counter() - sw_start
+        synapse_stage_duration_seconds.labels(stage="storage_writes").observe(sw_elapsed)
+    else:
+        record_ip_shape_history(storage, ip_session_id, details)
 
     return SynapseDecision(
         allowed=True,
